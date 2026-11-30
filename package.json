@@ -1,7 +1,7 @@
 {
   "name": "whalelife-plugin-discord",
-  "version": "0.6.1",
-  "description": "WhaleLife 的 Discord 私信与频道文字接入",
+  "version": "0.7.0",
+  "description": "WhaleLife 的 Discord 私信、频道聊天与语音通话插件",
   "private": true,
   "type": "module",
   "license": "AGPL-3.0-only",
@@ -12,7 +12,10 @@
     "test": "node --test tests/*.test.mjs"
   },
   "dependencies": {
+    "@discordjs/voice": "0.19.2",
     "discord.js": "14.28.1",
+    "mpg123-decoder": "1.0.3",
+    "opusscript": "0.0.8",
     "undici": "6.29.1"
   },
   "devDependencies": {

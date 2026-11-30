@@ -151,3 +151,31 @@ test('登录失败依次等待5/15/45秒，新客户端重试，手动重连可�
   assert.equal(saved.code,303); await state(/连接已关闭/);
   await tick(60000); assert.equal(clients.length,7); assert.equal(writes,1);
 });
+
+test('Discord SDK 将 MP3 和原消息引用组成同一条 multipart 私信', async t => {
+  const { REST } = await import('discord.js');
+  const { deliver } = await import('../transport.mjs');
+  const account = '100000000000000001', owner = '100000000000000002', room = '100000000000000003';
+  const msg = {account,peer:'dm:'+owner,text:'文字',deliveryId:'test-tts-multipart',replyTo:'100000000000000004'};
+  const data = Buffer.from([255,251,144,0,1,2,3,4]);
+  let uploaded;
+  const server = createServer(async (req,res) => {
+    const chunks=[];
+    for await (const chunk of req) chunks.push(chunk);
+    res.setHeader('content-type','application/json');
+    if (req.url.endsWith('/users/@me/channels')) return res.end(JSON.stringify({type:1,id:room,recipients:[{id:owner}]}));
+    const form = await new Response(Buffer.concat(chunks),{headers:{'content-type':req.headers['content-type']}}).formData();
+    uploaded = {file:form.get('files[0]'),body:JSON.parse(form.get('payload_json'))};
+    res.end(JSON.stringify({id:msg.replyTo,channel_id:room}));
+  });
+  server.listen(0,'127.0.0.1');
+  await once(server,'listening');
+  t.after(()=>{server.closeAllConnections(); return new Promise(resolve=>server.close(resolve));});
+  const rest = new REST({api:'http://127.0.0.1:'+server.address().port+'/api',retries:0}).setToken('test-only');
+  await deliver(rest,msg,{owner},account,new AbortController().signal,null,async()=>({name:'whale-reply.mp3',contentType:'audio/mpeg',data}));
+  assert.equal(uploaded.file.name,'whale-reply.mp3');
+  assert.equal(uploaded.file.type,'audio/mpeg');
+  assert.deepEqual(Buffer.from(await uploaded.file.arrayBuffer()),data);
+  assert.equal(uploaded.body.attachments[0].filename,uploaded.file.name);
+  assert.equal(uploaded.body.message_reference.message_id,msg.replyTo);
+});

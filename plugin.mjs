@@ -9,9 +9,11 @@ import { registerCommand, handleCommand } from './commands.mjs';
 import { attachmentHint, describePictures, hostImageLimitMiB, imageAttachments, imageLimitFor, imageNote, maxImageLimitMiB, validImageLimit } from './images.mjs';
 import { expiredImage, scheduleReceiptCleanup } from './receipts.mjs';
 import { incomingTurns, defaultQuietMs, minQuietMs, maxQuietMs } from './incoming-turns.mjs';
+import { acceptsVoice, listeningConnection, synthesisConnection, synthesizeReply, speechConnection, readVoice, VoiceNotice } from './voice.mjs';
+import { callGuestIds, createCalls } from './calls.mjs';
 import { setupPage } from './settings.mjs';
 
-const defaults = { enabled: false, dmDebounce:true, dmQuietMs:defaultQuietMs, channelMerge:true, token: '', owner: '', channels: [], pausedRoutes: [], inheritThreads: false, replyIntent: false, imageReasoning: 'auto', imageTimeout: 120, imageModel: '', imageMode: 'auto', imageLimitsMiB: {}, persona: 'whale', revision: '' };
+const defaults = { enabled: false, callChannel:'', callGuest:'', ttsModel:'', ttsVoice:'', voiceMode:'stt', listeningModel:'', sttModel:'', dmDebounce:true, dmQuietMs:defaultQuietMs, channelMerge:true, token: '', owner: '', channels: [], pausedRoutes: [], inheritThreads: false, replyIntent: false, imageReasoning: 'auto', imageTimeout: 120, imageModel: '', imageMode: 'auto', imageLimitsMiB: {}, persona: 'whale', revision: '' };
 
 export function validate(config) {
   if (typeof config.enabled !== 'boolean' || typeof config.persona !== 'string' || !config.persona.trim() ||
@@ -21,6 +23,16 @@ export function validate(config) {
   if (config.pausedRoutes !== undefined && (!Array.isArray(config.pausedRoutes) ||
       !config.pausedRoutes.every(key => typeof key === 'string' && /^[1-9]\d{16,19}:[1-9]\d{16,19}$/.test(key))))
     throw Error('频道暂停记录无效。');
+  callGuestIds(config.callGuest,config.owner);
+  if (config.callChannel && (!snowflake(config.callChannel) || !config.owner || !config.ttsModel ||
+      !(config.voiceMode === 'direct' ? config.listeningModel : config.sttModel)))
+    throw Error('启用语音通话需要有效的语音频道 ID、私信用户、语音输入模型及 TTS 模型。');
+  for (const value of [config.ttsModel, config.ttsVoice])
+    if (value !== undefined && (typeof value !== 'string' || value.length > 256 || /[\x00-\x1f]/.test(value))) throw Error('请检查语音合成模型和音色。');
+  if (!['stt','direct'].includes(config.voiceMode ?? 'stt')) throw Error('请选择有效的语音输入方式。');
+  if (typeof (config.listeningModel ?? '') !== 'string' || config.listeningModel?.length > 200) throw Error('直听模型 ID 无效。');
+  if (config.voiceMode === 'direct' && !config.listeningModel) throw Error('启用直听前请先选择支持音频输入的模型。');
+  if (typeof (config.sttModel ?? '') !== 'string' || config.sttModel?.length > 200) throw Error('语音识别模型 ID 无效。');
   if (config.imageMode !== undefined && !['auto','describe','off'].includes(config.imageMode))
     throw Error('请选择有效的图片处理方式。');
   if (config.imageMode === 'describe' && !config.imageModel) throw Error('始终转述需要先选择图片识别模型。');
@@ -51,7 +63,7 @@ function connectionCode(error) {
   return '';
 }
 
-export async function startPlugin(ctx, makeClient, downloadImage = fetch) {
+export async function startPlugin(ctx, makeClient, downloadImage = fetch, callDriver) {
   const saved = await ctx.config.read();
   const legacyMode = saved.imageModel ? 'describe' : 'off';
   let config = { ...defaults, imageMode: Object.keys(saved).length ? legacyMode : 'auto', ...saved };
@@ -95,12 +107,30 @@ export async function startPlugin(ctx, makeClient, downloadImage = fetch) {
     active = run;
     let activeImages = 0;
     const nativeQuestions = new Map();
+    const spokenInputs = new Set();
     const signal = AbortSignal.any([ctx.signal, run.controller.signal]);
     run.turns = incomingTurns(() => run.handle, signal, () => {
       if (!signal.aborted) ctx.logger.warn('Discord 来信处理未完成');
     });
     const current = config;
+    const calls = current.callChannel && createCalls({ctx,client,config:current,signal,driver:callDriver,
+      receive:(input,options)=>{
+        if (run.handle.supportsSenderProfile !== true) delete input.senderProfile;
+        return run.handle.receive(input,options);
+      },
+      notify:text=>deliver(client.rest,{account:run.account,peer:'dm:'+current.owner,text,deliveryId:randomUUID()},
+        current,run.account,signal,client.channels)});
+    function recordImages(messageId, routes) {
+      run.imageReport = {messageId, ...routes};
+    }
     status = attempt ? '正在重试登录（' + attempt + '/' + loginRetrySeconds.length + '）' : '正在连接';
+    function failedOriginals(messageId, reason) {
+      const report = run.imageReport;
+      if (report?.messageId !== messageId || !report.original.length) return;
+      for (const n of report.original) report.reasons[n] = reason;
+      report.skipped = [...report.skipped, ...report.original].sort((a,b) => a-b);
+      report.original = [];
+    }
     const setStatus = value => { if (!signal.aborted) status = value; };
     const connectionFailed = (label, error) => {
       if (signal.aborted) return;
@@ -110,9 +140,9 @@ export async function startPlugin(ctx, makeClient, downloadImage = fetch) {
     };
     client.on(Events.Error, error => connectionFailed('Discord 连接异常', error));
     client.on(Events.ShardError, error => connectionFailed('Discord 网关连接异常', error));
-    client.on(Events.ShardReconnecting, () => setStatus('正在重连'));
+    client.on(Events.ShardReconnecting, () => { if (calls) calls.disconnect(); setStatus('正在重连'); });
     client.on(Events.ShardResume, () => setStatus('已连接'));
-    client.on(Events.ShardDisconnect, event => connectionFailed('Discord 网关连接已断开', event));
+    client.on(Events.ShardDisconnect, event => { if (calls) calls.disconnect(); connectionFailed('Discord 网关连接已断开',event); });
     async function dispatch(packet) {
       if (signal.aborted) return;
       if (packet.t === 'READY') {
@@ -126,20 +156,49 @@ export async function startPlugin(ctx, makeClient, downloadImage = fetch) {
               async describeImages({messageId, images}, options) {
                 const context = nativeQuestions.get(messageId);
                 if (!context || context.numbers.length !== images.length) throw Error('原图上下文已失效，请重发。');
-                if (activeImages >= 3) throw Error('辅助识图正忙，请稍后重发。');
+                if (activeImages >= 3) {
+                  failedOriginals(messageId, '辅助识图正忙，请稍后重发。');
+                  throw Error('辅助识图正忙，请稍后重发。');
+                }
                 activeImages++;
                 try {
                   const answer = await describePictures(ctx, {
                     model:current.imageModel, reasoning:current.imageReasoning, timeoutSeconds:current.imageTimeout,
                     signal:AbortSignal.any([signal, options.signal])
                   }, context.question, images.map((image,i) => ({number:context.numbers[i], image})));
-                  if (answer.state !== 'done') throw Error(answer.note);
+                  if (answer.state !== 'done') {
+                    failedOriginals(messageId, answer.note);
+                    throw Error(answer.note);
+                  }
+                  if (run.imageReport?.messageId === messageId) {
+                    const report = run.imageReport;
+                    report.described = [...new Set([...report.described, ...context.numbers])].sort((a,b) => a-b);
+                    report.original = [];
+                  }
                   return answer.note;
+                } catch (error) {
+                  if (!signal.aborted && !options.signal.aborted) failedOriginals(messageId,
+                    error?.name === 'TimeoutError' ? '辅助识图超时，请稍后重发。' : '辅助识图失败，请稍后重发。');
+                  throw error;
                 } finally { activeImages--; }
               }
             }),
             send(message, options) {
-              return deliver(client.rest, message, current, user.id, AbortSignal.any([signal, options.signal]), client.channels);
+              const deliverySignal = AbortSignal.any([signal, options.signal]);
+              if (message.peer.startsWith('call:')) {
+                if (!calls || message.account !== run.account) throw Error('语音通话不可用');
+                return calls.send(message,deliverySignal);
+              }
+              const useSpeech = current.ttsModel && spokenInputs.has(message.replyTo);
+              const makeAudio = async () => {
+                try { return await synthesizeReply(ctx, current.ttsModel, current.ttsVoice, message.text, deliverySignal); }
+                catch (error) {
+                  deliverySignal.throwIfAborted();
+                  const reason = error instanceof VoiceNotice ? error.message : '语音合成服务不可用';
+                  ctx.logger.warn('Discord 语音回复改发文字', {reason});
+                }
+              };
+              return deliver(client.rest, message, current, user.id, deliverySignal, client.channels, useSpeech ? makeAudio : undefined);
             }
           });
           run.account = user.id;
@@ -172,21 +231,29 @@ export async function startPlugin(ctx, makeClient, downloadImage = fetch) {
         const checkParent = Boolean(packet.d.guild_id && !listed && current.inheritThreads);
         // Reserve the peer queue before looking up a thread. Inherited routes are
         // checked inside submit, before sending hints, reading images or calling receive.
-        const supported = imageAttachments(packet.d);
+        const voice = packet.d.guild_id === undefined && Boolean(packet.d.flags & (1 << 13));
+        const supported = voice ? [] : imageAttachments(packet.d);
         const direct = current.imageMode === 'auto' && run.handle.supportsImageInput === true;
         const canRead = current.imageMode !== 'off' && (direct || Boolean(current.imageModel));
         const limitMiB = direct && !current.imageModel ? hostImageLimitMiB : imageLimitFor(config.imageLimitsMiB, current.imageModel);
         const images = canRead ? supported : [];
-        if (supported.length && expiredImage(packet.d.id)) return;
-        const hint = supported.length && current.imageMode === 'auto' && !canRead
+        if ((voice || supported.length) && expiredImage(packet.d.id)) return;
+        const hint = voice ? '' : supported.length && current.imageMode === 'auto' && !canRead
           ? '当前宿主需要辅助模型转述图片。请选择图片识别模型，或升级至 WhaleLife v0.1.5 后重发。'
           : attachmentHint(packet.d.attachments, supported, canRead);
         const textInput = incoming(packet.d, run.account, current, '', listed || checkParent);
-        if (!textInput && !images.length && !hint) return;
-        const input = textInput ?? incoming(packet.d, run.account, current, '请看看这张图。', listed || checkParent);
+        if (!voice && !textInput && !images.length && !hint) return;
+        const input = textInput ?? incoming(packet.d, run.account, current, voice ? '语音留言' : '请看看这张图。', listed || checkParent);
         if (!input) return;
         const sendImageStatus = (text, kind = 'status') => deliver(client.rest, {account: run.account, peer: input.peer, text,
           replyTo: input.messageId, deliveryId: 'discord-image-' + kind + ':' + input.messageId}, current, run.account, signal, client.channels);
+        const command = packet.d.content.trim();
+        if (calls && input.peer === 'dm:'+current.owner && packet.d.type === 0 && !packet.d.attachments?.length &&
+            ['鲸鲸通话','鲸鲸组队通话','鲸鲸挂断'].includes(command)) {
+          const answer = await calls.control(input,command);
+          if (answer && !signal.aborted) await sendImageStatus(answer,'call');
+          return;
+        }
         if (run.handle.supportsSenderProfile !== true) delete input.senderProfile;
         let fallbackContext;
         const mode = packet.d.guild_id ? (config.channelMerge ? 'live' : 'single') : (config.dmDebounce ? 'quiet' : 'single');
@@ -197,7 +264,31 @@ export async function startPlugin(ctx, makeClient, downloadImage = fetch) {
               const allowed = await allowedChannel(current, packet.d.guild_id, packet.d.channel_id, client.channels);
               if (!allowed || signal.aborted) return;
             }
+            if (voice) {
+              const model = current.voiceMode === 'direct' ? current.listeningModel : current.sttModel;
+              const stopTyping = model && startImageTyping(client.rest, packet.d.channel_id, signal);
+              try {
+                const result = await readVoice(ctx, {mode:current.voiceMode, model, account:run.account,
+                  channel:packet.d.channel_id, messageId:input.messageId, attachment:packet.d.attachments?.[0], signal, download:downloadImage});
+                const label = result.mode === 'direct' ? '【原声听取】' : '【语音转写】';
+                const spoken = incoming({...packet.d, content:[packet.d.content.trim(), label+result.text].filter(Boolean).join('\n')},
+                  run.account, current).text;
+                if (spoken.length > 16000) throw new VoiceNotice('这条语音和附带文字太长，请分条重发。');
+                input.text = spoken;
+                if (current.ttsModel) spokenInputs.add(input.messageId);
+              } catch (error) {
+                signal.throwIfAborted();
+                await sendImageStatus(error instanceof VoiceNotice ? error.message : '未能读取语音，请重新发送。', 'voice');
+                if (!textInput) return;
+              } finally { if (stopTyping) stopTyping(); }
+            }
             if (hint) {
+              if (!canRead && supported.length) {
+                const skipped = packet.d.attachments.flatMap((file,i) => supported.includes(file) ? [i+1] : []);
+                const reason = current.imageMode === 'off' ? '图片识别已关闭。' : '当前宿主需要配置辅助识图模型。';
+                recordImages(input.messageId, {original:[], described:[], skipped,
+                  reasons:Object.fromEntries(skipped.map(n => [n,reason]))});
+              }
               const notice = sendImageStatus(hint);
               if (!textInput) { await notice; return; }
               void notice.catch(() => { if (!signal.aborted) ctx.logger.warn('Discord 附件提示发送失败'); });
@@ -209,6 +300,7 @@ export async function startPlugin(ctx, makeClient, downloadImage = fetch) {
               try {
                 recognition = await imageNote({ctx, account:run.account, channel:packet.d.channel_id,
                   input:batchQuestion ? {...input, text:batchQuestion} : input, images, attachments:packet.d.attachments, sendAttachmentNotice:text => sendImageStatus(text, 'size'),
+                  onPrepared:routes => recordImages(input.messageId, routes),
                   model:current.imageModel, direct, limitMiB, reasoning:current.imageReasoning, timeoutSeconds:current.imageTimeout, signal, busy, download:downloadImage,
                   startTyping: () => startImageTyping(client.rest, packet.d.channel_id, signal)});
               } finally { if (!busy) activeImages--; }
@@ -232,10 +324,12 @@ export async function startPlugin(ctx, makeClient, downloadImage = fetch) {
             return true;
           },
           cleanup() {
+            spokenInputs.delete(input.messageId);
             if (fallbackContext && nativeQuestions.get(input.messageId) === fallbackContext) nativeQuestions.delete(input.messageId);
           },
           async finished(result) {
             if (input.images && result.status === 'generation_failed' && !result.duplicate && !signal.aborted) {
+              failedOriginals(input.messageId, '主模型未能完成本轮回复，请稍后重发。');
               await sendImageStatus(current.imageModel ? '本次主模型未能完成看图，请稍后重发或切到「始终转述」。'
                 : '本次主模型未能完成看图。可选择辅助识图模型，以便主模型明确不支持图片时转述。');
             }
@@ -291,11 +385,16 @@ export async function startPlugin(ctx, makeClient, downloadImage = fetch) {
   const connectionState = () => ({
     status: [status, active?.commandNotice].filter(Boolean).join(' · '), lastError,
     online: status === '已连接', enabled: config.enabled,
+    ...(active?.imageReport && {imageReport: {
+      original:active.imageReport.original, described:active.imageReport.described, skipped:active.imageReport.skipped,
+      ...(active.imageReport.skipped.length && {skippedText:active.imageReport.skipped.map(n =>
+        '图'+n+' · '+(active.imageReport.reasons[n] || '未能确认处理结果，请重发。')).join('\n')})
+    }}),
     account: active?.account || '', canBind: Boolean(active?.handle && config.owner)
   });
   setupPage(ctx, {
     connectionState,
-    state: () => ({ config, ...connectionState(), personas: ctx.personas.list(), imageModels: ctx.models.list('chat').filter(m => m.callable) }),
+    state: () => ({ config, ...connectionState(), personas: ctx.personas.list(), ttsModels:ctx.models.list('tts'), speechModels:ctx.models.list('stt'), listeningModels:ctx.models.list('chat').filter(m => m.callable && acceptsVoice(m)), imageModels: ctx.models.list('chat').filter(m => m.callable) }),
     reconnect: revision => serial(async () => {
       if (revision !== config.revision) throw Error('配置已变更，请刷新后再连接。');
       if (!config.enabled) throw Error('请先启用并保存 Discord 连接。');
@@ -305,6 +404,9 @@ export async function startPlugin(ctx, makeClient, downloadImage = fetch) {
     save: (revision, fields) => serial(async () => {
       if (revision !== config.revision) throw Error('配置已变更，请刷新后再保存。');
       const next = validate({ ...fields, imageLimitsMiB:config.imageLimitsMiB, pausedRoutes: config.pausedRoutes, token: fields.token || config.token, revision: randomUUID() });
+      if (next.ttsModel) synthesisConnection(ctx,next.ttsModel);
+      if (next.voiceMode === 'direct') listeningConnection(ctx,next.listeningModel);
+      else if (next.sttModel) speechConnection(ctx,next.sttModel);
       if (next.imageMode !== 'off' && next.imageModel && !ctx.models.list('chat').some(m => m.id === next.imageModel && m.callable))
         throw Error('请选择已启用、支持图像输入的对话模型。');
       if (!ctx.personas.list().some(p => p.id === next.persona)) throw Error('请选择已存在的人格。');

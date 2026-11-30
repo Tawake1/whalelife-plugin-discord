@@ -105,7 +105,7 @@ export function startImageTyping(rest, channel, parentSignal) {
   return () => controller.abort();
 }
 
-export async function deliver(rest, message, config, account, signal, channels) {
+export async function deliver(rest, message, config, account, signal, channels, makeAudio) {
   signal.throwIfAborted();
   if (account !== message.account) throw Error('Bot 账号已变更');
   const [kind, first, second, extra] = message.peer.split(':');
@@ -121,17 +121,35 @@ export async function deliver(rest, message, config, account, signal, channels) 
   } else throw Error('目的地不在当前允许范围内');
   const parts = splitText(message.text);
   if (!parts.length) throw Error('没有可发送的文字');
-  for (const [index, content] of parts.entries()) {
-    signal.throwIfAborted();
+  const path = '/channels/' + channelId + '/messages';
+  function envelope(index) {
     const nonce = createHash('sha256').update(JSON.stringify([message.deliveryId, index])).digest('hex').slice(0, 24);
-    const body = { content, nonce, enforce_nonce: true, allowed_mentions: { parse: [], replied_user: false } };
-    if (!index && snowflake(message.replyTo)) {
-      body.message_reference = { message_id: message.replyTo, fail_if_not_exists: false };
+    const body = {nonce, enforce_nonce:true, allowed_mentions:{parse:[], replied_user:false}};
+    if (!index && snowflake(message.replyTo)) body.message_reference = {message_id:message.replyTo, fail_if_not_exists:false};
+    return body;
+  }
+  async function post(options) {
+    signal.throwIfAborted();
+    const result = await rest.post(path, {...options, signal});
+    if (!snowflake(result?.id) || result.channel_id !== channelId) throw Error('Discord 投递未确认');
+  }
+  if (kind === 'dm' && makeAudio) {
+    const file = await makeAudio();
+    if (file) {
+      try {
+        await post({body:{...envelope(0), attachments:[{id:0, filename:file.name}]}, files:[file]});
+        return;
+      } catch (error) {
+        signal.throwIfAborted();
+        // Only retry as text when Discord explicitly rejected this upload.
+        if (![400,403,413,415].includes(error?.status)) throw Error('Discord 未确认语音回复，请核对实际消息');
+      }
     }
-    try {
-      const result = await rest.post('/channels/' + channelId + '/messages', { body, signal });
-      if (!snowflake(result?.id) || result.channel_id !== channelId) throw Error();
-    } catch {
+  }
+  for (const [index, content] of parts.entries()) {
+    try { await post({body:{...envelope(index), content}}); }
+    catch {
+      signal.throwIfAborted();
       throw Error('Discord 未确认第 ' + (index + 1) + '/' + parts.length + ' 段，已确认 ' + index + ' 段；请核对实际消息');
     }
   }

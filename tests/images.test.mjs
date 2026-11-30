@@ -372,3 +372,29 @@ test('超出张数时告知 Discord 原附件序号，重复投递复用提示',
   assert.equal(notices.length,1);
   assert.match(notices[0],/图12.*分条重发/);
 });
+
+test('逐图保留跳过原因和附件编号，隐藏原始错误和识图输出', async () => {
+  const {args} = fixture();
+  const names = ['good','large','unknown','offline','timeout'];
+  args.images = names.map(name => ({...attachment, url:prefix+name,
+    size:name === 'large' ? 4*1024*1024 : png.length}));
+  args.attachments = [{filename:'notes.txt'}, ...args.images];
+  args.limitMiB = 3.5;
+  args.download = async url => {
+    const name = url.pathname.split('/').pop();
+    if (name === 'offline') throw Error('private-test-detail');
+    if (name === 'timeout') throw new DOMException('private-test-detail','TimeoutError');
+    return new Response(name === 'unknown' ? 'bad bytes' : png);
+  };
+  args.ctx.llm.chat = async () => ({text:'private-test-caption', finish_reason:'length'});
+  let report;
+  await imageNote({...args, onPrepared:value => { report = value; }});
+  assert.deepEqual(report.skipped,[2,3,4,5,6]);
+  assert.deepEqual(report.described,[]);
+  assert.match(report.reasons[2], /截断/);
+  assert.match(report.reasons[3], /3\.5 MiB/);
+  assert.match(report.reasons[4], /文件头/);
+  assert.match(report.reasons[5], /下载失败/);
+  assert.match(report.reasons[6], /下载超时/);
+  assert.doesNotMatch(JSON.stringify(report),/private-test|https:|base64/);
+});

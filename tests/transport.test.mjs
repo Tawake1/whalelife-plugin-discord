@@ -109,3 +109,26 @@ test('引用只读取一层，长文本在完整 Unicode 字符处截断', () =>
   assert.match(result.text, /已截断/);
   assert.doesNotMatch(result.text, /nested-secret/);
 });
+
+test('音频被 Discord 明确拒绝才改发文字，发送结果未知时停止', async () => {
+  const msg = {account:bot,peer:'dm:'+owner,text:'原回复',deliveryId:'voice-test',replyTo:mid};
+  for (const status of [413,502]) {
+    const sent = [];
+    const rest = {post:async (path,options) => {
+      if (path === '/users/@me/channels') return {type:1,id:room,recipients:[{id:owner}]};
+      sent.push(options);
+      if (options.files) throw Object.assign(Error(),{status});
+      return {id:mid,channel_id:room};
+    }};
+    const result = deliver(rest,msg,config,bot,signal,null,async()=>({name:'reply.mp3',data:Buffer.alloc(5)}));
+    if (status === 413) {
+      await result;
+      assert.equal(sent.length,2);
+      assert.equal(sent[1].body.content,msg.text);
+      assert.equal(sent[0].body.nonce,sent[1].body.nonce);
+    } else {
+      await assert.rejects(result,/未确认语音/);
+      assert.equal(sent.length,1);
+    }
+  }
+});

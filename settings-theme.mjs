@@ -3,68 +3,64 @@
  */
 import { createHash } from 'node:crypto';
 
-// This script only manages presentation. Inputs, connection state and form submissions stay with the host.
-function setupAppearance() {
-  const root = document.documentElement;
-  const key = 'whalelife.discord.settings.appearance';
-  try {
-    if (localStorage.getItem(key) === 'swiss') root.dataset.theme = 'swiss';
-  } catch { /* The default also works when browser storage is unavailable. */ }
-  document.addEventListener('DOMContentLoaded', () => {
-    const settings = document.querySelector('.settings');
-    if (!settings) return;
-    const nav = settings.querySelector('nav');
-    const menu = settings.querySelector('.menu');
-    const links = [...nav.querySelectorAll('a')];
-    const sections = [...settings.querySelectorAll('section[id]')];
-    const themes = [...settings.querySelectorAll('[data-choice]')];
-    function closeMenu() {
-      nav.classList.remove('open');
-      menu.setAttribute('aria-expanded', 'false');
+function setupNavigation() {
+  const settings = document.querySelector('.settings');
+  if (!settings) return;
+  const nav = settings.querySelector('nav');
+  const menu = settings.querySelector('.menu');
+  const access = nav.querySelector('[href="#access"]');
+  const children = document.getElementById('access-children');
+  const formSection = settings.querySelector('input[name="section"]');
+  const links = [...nav.querySelectorAll('a')];
+  const sections = [...settings.querySelectorAll('section[id]')];
+  function closeMenu() {
+    nav.classList.remove('open');
+    menu.setAttribute('aria-expanded', 'false');
+  }
+  function showSection(id, {fold = false, keepMenu = false} = {}) {
+    // Old bookmarks to the binding panel now open the private chat settings.
+    const route = id === 'binding' ? 'dm' : id;
+    const current = sections.some(s => s.id === route) ? route : settings.dataset.start;
+    const expanded = !fold && ['access','dm','guild'].includes(current);
+    children.hidden = !expanded;
+    access.setAttribute('aria-expanded', String(expanded));
+    formSection.value = current;
+    for (const section of sections) {
+      section.classList.toggle('inactive', section.id !== current && !(current === 'vision' && section.id === 'image-limits') &&
+        !(current === 'dm' && section.id === 'binding'));
     }
-    function showSection(id) {
-      const current = sections.some(s => s.id === id) ? id : settings.dataset.start;
-      for (const section of sections) {
-        section.classList.toggle('inactive', section.id !== current && !(current === 'vision' && section.id === 'image-limits'));
-      }
-      for (const link of links) {
-        if (link.hash.slice(1) === current) link.setAttribute('aria-current', 'location');
-        else link.removeAttribute('aria-current');
-      }
-      settings.querySelector('.connection-actions').classList.toggle('inactive', ['image-limits','binding'].includes(current));
-      closeMenu();
+    for (const link of links) {
+      if (link.hash.slice(1) === current) link.setAttribute('aria-current', 'location');
+      else link.removeAttribute('aria-current');
     }
-    function paint() {
-      for (const button of themes) button.setAttribute('aria-pressed', String(button.dataset.choice === root.dataset.theme));
-      showSection(location.hash.slice(1));
-    }
-    for (const button of themes) button.addEventListener('click', () => {
-      root.dataset.theme = button.dataset.choice;
-      try { localStorage.setItem(key, root.dataset.theme); } catch { /* Keep this page's choice. */ }
-      paint();
-    });
-    menu.addEventListener('click', () => menu.setAttribute('aria-expanded', String(nav.classList.toggle('open'))));
-    for (const link of links) link.addEventListener('click', event => {
-      if (root.dataset.theme !== 'discord' || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
-      event.preventDefault();
-      if (location.hash !== link.hash) history.pushState(null, '', link.hash);
-      showSection(link.hash.slice(1));
-      document.querySelector(link.hash + ' h2').focus({preventScroll:true});
-      window.scrollTo(0, 0);
-    });
-    window.addEventListener('popstate', paint);
-    window.addEventListener('hashchange', paint);
-    // Reveal a hidden invalid field before the browser focuses it.
-    settings.addEventListener('invalid', event => {
-      const section = event.target.closest('section.inactive');
-      if (section && root.dataset.theme === 'discord') {
-        history.replaceState(null, '', '#' + section.id);
-        showSection(section.id);
-      }
-    }, true);
-    paint();
-    root.classList.add('interactive');
+    settings.querySelector('.connection-actions').classList.toggle('inactive', ['image-limits','binding'].includes(current));
+    if (!keepMenu) closeMenu();
+  }
+  const showCurrentSection = () => showSection(location.hash.slice(1));
+  menu.addEventListener('click', () => menu.setAttribute('aria-expanded', String(nav.classList.toggle('open'))));
+  for (const link of links) link.addEventListener('click', event => {
+    if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+    event.preventDefault();
+    const parent = link === access;
+    const fold = parent && link.hasAttribute('aria-current') && !children.hidden;
+    if (location.hash !== link.hash) history.pushState(null, '', link.hash);
+    showSection(link.hash.slice(1), {fold, keepMenu:parent});
+    if (parent) return;
+    document.querySelector(link.hash + ' h2').focus({preventScroll:true});
+    window.scrollTo(0, 0);
   });
+  window.addEventListener('popstate', showCurrentSection);
+  window.addEventListener('hashchange', showCurrentSection);
+  // Reveal a hidden invalid field before the browser focuses it.
+  settings.addEventListener('invalid', event => {
+    const section = event.target.closest('section.inactive');
+    if (section) {
+      history.replaceState(null, '', '#' + section.id);
+      showSection(section.id);
+    }
+  }, true);
+  showCurrentSection();
+  document.documentElement.classList.add('interactive');
 }
 function watchConnection() {
   const form = document.getElementById('reconnect-form');
@@ -87,6 +83,14 @@ function watchConnection() {
     binding.form.elements.account.value = state.account;
     binding.disabled = !state.canBind;
     document.getElementById('binding-help').textContent = state.canBind ? '查看后可确认更改。' : '先连接 Bot，并保存允许私信的用户 ID。';
+    const report = state.imageReport;
+    document.getElementById('report-empty').hidden = Boolean(report);
+    document.getElementById('image-report').hidden = !report;
+    for (const key of ['original','described','skipped']) {
+      const el = document.getElementById('report-'+key);
+      const value = (key === 'skipped' && report?.skippedText) || report?.[key]?.map(n => '图'+n).join('、') || '—';
+      if (el.textContent !== value) el.textContent = value;
+    }
     button.disabled = !state.enabled || posting;
   }
 
@@ -153,21 +157,49 @@ function watchConnection() {
   schedule(0);
 }
 
-export const appearanceScript = '(' + setupAppearance.toString() + ')();document.addEventListener("DOMContentLoaded",' + watchConnection.toString() + ');';
+function previewQuietTime() {
+  const button = document.getElementById('try-quiet');
+  if (!button) return;
+  const input = document.getElementById('dmQuietMs');
+  const enabled = button.form.elements.dmDebounce;
+  const status = document.getElementById('quiet-preview-status');
+  const hint = status.textContent;
+  let timer, count = 0;
+  function reset() {
+    clearTimeout(timer);
+    count = 0;
+    status.textContent = hint;
+  }
+  button.addEventListener('click', () => {
+    clearTimeout(timer);
+    if (!enabled.checked) { count = 0; status.textContent = '等待已关闭，每条私信立即处理。'; return; }
+    if (!input.reportValidity()) { reset(); return; }
+    const ms = input.valueAsNumber;
+    count++;
+    status.textContent = '已模拟 ' + count + ' 条，从这一条起等 ' + ms + ' 毫秒…';
+    timer = setTimeout(() => {
+      status.textContent = '等待结束，这 ' + count + ' 条私信现在会一起处理。';
+      count = 0;
+    }, ms);
+  });
+  input.addEventListener('input', reset);
+  enabled.addEventListener('change', reset);
+  window.addEventListener('pagehide', reset);
+  button.closest('.quiet-preview').hidden = false;
+}
+
+export const appearanceScript = 'document.addEventListener("DOMContentLoaded",' + setupNavigation.toString() + ');document.addEventListener("DOMContentLoaded",' + watchConnection.toString() + ');document.addEventListener("DOMContentLoaded",' + previewQuietTime.toString() + ');';
 export const scriptHash = createHash('sha256').update(appearanceScript).digest('base64');
 
 export const themeStyles = `
 .topbar { display:flex; align-items:center; justify-content:space-between; gap:.7rem; padding:.55rem 0 }
-.chooser { display:none; align-items:center; gap:.5rem; font-size:.85rem }
-.interactive .chooser { display:flex }
-.chooser button { min-height:2.1rem; font-size:.85rem; padding:.25rem .65rem }
-.chooser button[aria-pressed=true] { color:var(--paper); background:var(--ink) }
 .crumb { font-size:.85rem; color:var(--muted) }
-.menu,.brand,.nav-icon { display:none }
+.menu { display:none }
 .connection-actions { margin:0 0 2rem }
 .unit input { flex:1 }
 .unit span { white-space:nowrap }
-:root[data-theme=discord] {
+:root {
+  font:16px/1.6 Inter, "Noto Sans CJK SC", "Microsoft YaHei", system-ui, sans-serif;
   color-scheme:dark;
   --paper:#25262b; --ink:#f1f1f5; --muted:#c2c3ce; --line:#43444e; --field:#212228;
   --edge:#646570; --accent:#c3c1ff; --on:#75dfae; --panel:#2d2e36; --sidebar:#1b1c21;
@@ -184,17 +216,20 @@ export const themeStyles = `
   nav a { display:flex; align-items:center; gap:.6rem; width:100%; padding:.52rem .65rem;
     text-decoration:none; border-radius:.4rem; color:var(--muted) }
   nav a:hover,nav a[aria-current] { background:#393952; color:#eeedff; text-decoration:none }
+  .disclosure { margin-inline-start:auto; width:.5rem; height:.5rem; border:solid currentColor;
+    border-width:0 1.5px 1.5px 0; transform:rotate(-45deg); margin-inline-end:.25rem }
+  [aria-expanded=true] .disclosure { transform:rotate(45deg) }
+  #access-children { margin:.2rem 0 .4rem 1.2rem; padding-left:.55rem; border-left:1px solid var(--line) }
+  #access-children a { font-size:.95rem }
+  .card h3 { font-size:1rem; margin:.65rem 0 .25rem }
+  .card+.card { margin-top:.85rem }
   .nav-icon { display:inline-block; width:1.15rem; height:1.15rem; flex:none; vertical-align:-.15em }
   .topbar,header,.panels { grid-column:2; width:100%; padding-inline:clamp(1.4rem,5vw,4rem) }
   .topbar { grid-row:1; min-height:3.9rem; border-bottom:1px solid var(--line) }
-  .chooser { background:var(--field); padding:.18rem; border-radius:.45rem; border:1px solid var(--line); gap:.12rem }
-  .chooser button { border-color:transparent; background:transparent; border-radius:.3rem; color:var(--muted) }
-  .chooser button[aria-pressed=true] { background:#444457; color:#f6f5ff }
   header,.panels { max-width:65rem; margin-inline:auto }
   header { grid-row:2; border:0 }
   .hero { padding:1.7rem 0 1rem }
   h1 { font-size:clamp(1.75rem,3vw,2.25rem); letter-spacing:-.035em }
-  .context,.mark { display:none }
   .summary { border:1px solid var(--line); border-radius:.75rem; background:var(--panel); padding:.8rem 0; grid-template-columns:1fr 1.3fr .85fr }
   .summary>div,.summary>div:first-child { padding:.12rem 1rem }
   .summary dt { font-size:.82rem }
@@ -234,6 +269,6 @@ export const themeStyles = `
     .detail { margin:1rem }
   }
 }
-@media(max-width:48rem) { html.interactive[data-theme=discord] .menu { display:inline-flex } }
-@media(max-width:23rem) { .crumb { display:none } .topbar { justify-content:flex-end } .menu { margin-right:auto } }
+@media(max-width:48rem) { html.interactive .menu { display:inline-flex } }
+@media(max-width:23rem) { .crumb { display:none }  }
 `;

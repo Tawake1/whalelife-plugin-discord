@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {setImmediate as settled} from 'node:timers/promises';
-import {incomingTurns} from '../incoming-turns.mjs';
+import {incomingTurns, defaultQuietMs} from '../incoming-turns.mjs';
 
 function fixture(t) {
   t.mock.timers.enable({apis:['setTimeout']});
@@ -25,7 +25,7 @@ function fixture(t) {
     }
   };
   const scheduler = incomingTurns(() => host, controller.signal, error => errors.push(error));
-  function add(id, {mode='quiet', delay=600, peer='dm:owner', sender='owner', prepare}={}) {
+  function add(id, {mode='quiet', delay=defaultQuietMs, peer='dm:owner', sender='owner', prepare}={}) {
     scheduler.add({input:{peer,sender,messageId:id,text:id}, question:id,
       prepare:async question => {questions.push(question); await prepare?.(); return true;},
       finished:() => {}, cleanup:() => {}}, mode, delay);

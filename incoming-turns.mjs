@@ -1,7 +1,7 @@
 /*! Copyright (c) 2026 WhaleLife Discord plugin contributors.
  * SPDX-License-Identifier: AGPL-3.0-only. See LICENSE-ADDITIONAL.
  */
-export const defaultQuietMs = 600;
+export const defaultQuietMs = 1500;
 export const minQuietMs = 100;
 export const maxQuietMs = 5000;
 

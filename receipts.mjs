@@ -13,12 +13,11 @@ export function expiredImage(id, now = Date.now()) {
 
 // Only visit the plugin-owned, numeric account/channel/message receipt layout.
 export async function pruneReceipts(data, signal, now = Date.now()) {
-  const root = join(data, 'image-receipts');
-  for (const dir of [data, root]) {
+  async function directoryExists(dir) {
     const info = await lstat(dir).catch(error => {
       if (error.code !== 'ENOENT') throw error;
     });
-    if (!info?.isDirectory()) return;
+    return info?.isDirectory();
   }
   async function visit(dir, depth) {
     for (const entry of await readdir(dir, {withFileTypes:true})) {
@@ -29,7 +28,11 @@ export async function pruneReceipts(data, signal, now = Date.now()) {
         await unlink(file);
     }
   }
-  await visit(root, 0);
+  if (!await directoryExists(data)) return;
+  for (const name of ['image-receipts','voice-receipts']) {
+    const root = join(data,name);
+    if (await directoryExists(root)) await visit(root,0);
+  }
 }
 
 export function scheduleReceiptCleanup(ctx) {
@@ -38,7 +41,7 @@ export function scheduleReceiptCleanup(ctx) {
     if (running || ctx.signal.aborted) return;
     running = true;
     try { await pruneReceipts(fileURLToPath(new URL('./data/', import.meta.url)), ctx.signal); }
-    catch { if (!ctx.signal.aborted) ctx.logger.warn('Discord 图片收据清理未完成'); }
+    catch { if (!ctx.signal.aborted) ctx.logger.warn('Discord 附件收据清理未完成'); }
     finally { running = false; }
   }
   void sweep();

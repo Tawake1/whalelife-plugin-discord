@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { crc32, deflateSync } from 'node:zlib';
 import { createServer } from 'node:http';
 import assert from 'node:assert/strict';
 import { mkdir, writeFile, cp, copyFile, readFile } from 'node:fs/promises';
@@ -20,6 +21,22 @@ const hidden = (html, key) => {
   assert.ok(match, 'missing field ' + key + ' in ' + html);
   return match[1];
 };
+// Nine valid 1×1 RGB PNGs with distinct pixels, checked byte-for-byte at the model boundary.
+function swatchPng(number) {
+  function chunk(name, data) {
+    const chunk = Buffer.alloc(data.length + 12);
+    chunk.writeUInt32BE(data.length);
+    chunk.write(name, 4);
+    data.copy(chunk, 8);
+    chunk.writeUInt32BE(crc32(chunk.subarray(4, -4)), chunk.length - 4);
+    return chunk;
+  }
+  const header = Buffer.from('00000001000000010802000000', 'hex');
+  const scanline = Buffer.from([0, number * 25, 255 - number * 25, number * 7]);
+  return Buffer.concat([Buffer.from('89504e470d0a1a0a', 'hex'), chunk('IHDR', header),
+    chunk('IDAT', deflateSync(scanline)), chunk('IEND', Buffer.alloc(0))]);
+}
+const swatches = Array.from({length:9}, (_,i) => swatchPng(i+1));
 async function until(check) {
   for (let i = 0; i < 200; i++) {
     const value = await check();
@@ -34,15 +51,41 @@ test('独立宿主进程：配置、网页续聊、频道/讨论串隔离、多�
   const folder = join(root, 'plugins/discord');
   await mkdir(folder, { recursive: true });
   await mkdir(join(root, 'config'));
-  for (const name of ['plugin.yaml', 'package.json', 'index.ts', 'plugin.mjs', 'incoming-turns.mjs', 'images.mjs', 'commands.mjs', 'vision.mjs', 'receipts.mjs', 'transport.mjs', 'settings.mjs', 'settings-theme.mjs'])
+  for (const name of ['plugin.yaml', 'package.json', 'index.ts', 'plugin.mjs', 'incoming-turns.mjs', 'images.mjs', 'commands.mjs', 'vision.mjs', 'voice.mjs', 'calls.mjs', 'call-driver.mjs', 'call-media.mjs', 'receipts.mjs', 'transport.mjs', 'settings.mjs', 'settings-theme.mjs'])
     await copyFile(join(source, name), join(folder, name));
   await cp(join(source, 'node_modules'), join(folder, 'node_modules'), { recursive: true });
   const config = JSON.parse(await readFile(join(host, 'config.example.json'), 'utf8'));
-  const observed = [];
+  const observed = [], speechRequests = [], directRequests = [];
+  const synthesisRequests = [];
+  const mp3 = Buffer.from("SUQzBAAAAAAAIlRTU0UAAAAOAAADTGF2ZjYxLjcuMTAzAAAAAAAAAAAAAAD/8yjEAAAAA0gAAAAATEFNRTMuMTAwVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVUxBTUUzLjEwMFVVVVVVVVVVVVX/8yjEOwAAA0gAAAAAVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVX/8yjEdgAAA0gAAAAAVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVX/8yjEsQAAA0gAAAAAVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVX/8yjExAAAA0gAAAAAVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVU=","base64");
+  let synthesisStatus = 200, invalidAudio = false;
+  let directStatus = 200;
+  let speechStatus = 200;
+  // 100 ms of silence, encoded as an Ogg Opus voice message.
+  const audio64 = "T2dnUwACAAAAAAAAAAAf5TAcAAAAAJ0PlNoBE09wdXNIZWFkAQE4AYC7AAAAAABPZ2dTAAAAAAAAAAAAAB/lMBwBAAAAK53P7gE9T3B1c1RhZ3MMAAAATGF2ZjYxLjcuMTAzAQAAAB0AAABlbmNvZGVyPUxhdmM2MS4xOS4xMDEgbGlib3B1c09nZ1MABPgTAAAAAAAAH+UwHAIAAADehCrVBgMDAwMDA/j//vj//vj//vj//vj//vj//g==";
   const endpoint = createServer(async (req, res) => {
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
-    observed.push(JSON.parse(Buffer.concat(chunks)));
+    if (req.url === '/v1/audio/speech') {
+      synthesisRequests.push({body:JSON.parse(Buffer.concat(chunks)), auth:req.headers.authorization});
+      res.writeHead(synthesisStatus,{'Content-Type':'audio/mpeg'});
+      return res.end(invalidAudio ? Buffer.from('invalid audio') : mp3);
+    }
+    if (req.url === '/v1/audio/transcriptions') {
+      const form = await new Response(Buffer.concat(chunks), {headers:{'content-type':req.headers['content-type']}}).formData();
+      speechRequests.push({model:form.get('model'), audio:Buffer.from(await form.get('file').arrayBuffer()).toString('base64'),
+        auth:req.headers.authorization, format:form.get('response_format')});
+      await delay(100);
+      res.writeHead(speechStatus,{'Content-Type':'application/json'});
+      return res.end(JSON.stringify({text:Buffer.from(await form.get('file').arrayBuffer()).toString() === 'RIFFguestWAVE' ? '好友想去看海' : '我说的是月亮'}));
+    }
+    const json = JSON.parse(Buffer.concat(chunks));
+    if (json.model === 'Qwen/Qwen3-Omni-30B-A3B-Instruct') {
+      directRequests.push({path:req.url, body:json});
+      res.writeHead(directStatus,{'Content-Type':'application/json'});
+      return res.end(JSON.stringify({choices:[{finish_reason:'stop',message:{content:'她轻声说今天下雨了。'}}]}));
+    }
+    observed.push(json);
     res.setHeader('Content-Type','application/json');
     if (observed.length === 2) {
       res.statusCode = 422;
@@ -56,6 +99,9 @@ test('独立宿主进程：配置、网页续聊、频道/讨论串隔离、多�
     web: { port: 0 }, log: { level: 'error' },
     providers: [{ id: 'test', base_url: 'http://127.0.0.1:'+endpoint.address().port+'/v1', api_key: 'synthetic' }],
     models: [{ id: 'chat', name: 'Test', provider: 'test', model: 'test', type: 'chat', enabled: true, context_window: 32000 },
+      {id:'omni',name:'Test Omni',provider:'test',model:'Qwen/Qwen3-Omni-30B-A3B-Instruct',type:'chat',enabled:true,context_window:32000},
+      {id:'synth',name:'Reply voice',provider:'test',model:'test-tts',type:'tts',enabled:true,parameters:{voice:'provider-default'}},
+      {id:'speech',name:'Test Speech',provider:'test',model:'example-stt',type:'stt',enabled:true},
       {id:'vision',name:'Vision',provider:'test',model:'deepseek-flash',type:'chat',enabled:true,context_window:32000}],
     model_bindings: { chat: 'chat' }
   });
@@ -63,7 +109,7 @@ test('独立宿主进程：配置、网页续聊、频道/讨论串隔离、多�
   let app, cookie, url;
   const calls = [], visionRequests = [], nativeCalls = [];
   const modelHttp = await import(pathToFileURL(join(host, 'core/model-http.ts')));
-  let nativeError, blockNextChat;
+  let nativeError, blockNextChat, truncateCaption = false;
   async function open() {
     app = await boot(root);
     assert.equal(app.runtime.records.get('discord')?.status, 'active', app.runtime.records.get('discord')?.error);
@@ -75,7 +121,7 @@ test('独立宿主进程：配置、网页续聊、频道/讨论串隔离、多�
           return {text:'模拟直接看到了图', toolCalls:[], usage:{}};
         }
         visionRequests.push(input);
-        if (visionRequests.length <= 2) return {text:'主体特征：', finish_reason:'length', toolCalls:[], usage:{}};
+        if (truncateCaption || visionRequests.length <= 2) return {text:'主体特征：', finish_reason:'length', toolCalls:[], usage:{}};
         return { text:'模拟图像观察：红色标记', toolCalls:[], usage:{} };
       }
       calls.push(input.messages.map(m => m.content).join('\n'));
@@ -98,7 +144,7 @@ test('独立宿主进程：配置、网页续聊、频道/讨论串隔离、多�
   assert.match(freshSettings, /连接已关闭/);
   assert.match(freshSettings, /name="dmDebounce" type="checkbox" checked/);
   assert.match(freshSettings, /name="channelMerge" type="checkbox" checked/);
-  assert.match(freshSettings, /name="dmQuietMs"[^>]+value="600"/);
+  assert.match(freshSettings, /name="dmQuietMs"[^>]+value="1500"/);
   assert.match(freshSettings, /value="auto" selected>自动（优先直看）/);
   assert.equal((await request('/plugins/discord/save', { revision:'', enabled:'on', persona:'whale', owner:'123' })).status, 400);
   await app.close();
@@ -107,29 +153,51 @@ test('独立宿主进程：配置、网页续聊、频道/讨论串隔离、多�
     import { EventEmitter } from 'node:events';
     import { startPlugin } from './plugin.mjs';
     export async function apply(ctx) {
-      let client;
+      let client, onSpeaker;
+      const roomId = '100000000000001234';
+      const states = new Map([['${owner}',{id:'${owner}',channelId:roomId}]]);
+      const members = new Map();
+      const guild = {id:'${server}',available:true,voiceStates:{cache:states},members:{cache:members}};
+      const joined = [], played = [];
       const sent = [], commandReplies = [], typing = [];
-      ctx.provide('discord-test', { emit(packet) { client.emit('raw', packet); }, sent: () => sent, typing: () => typing, commandReplies: () => commandReplies });
+      ctx.provide('discord-test', { emit(packet) { client.emit('raw', packet); }, speak(id){onSpeaker?.(id);},
+        played:()=>played, joined:()=>joined, nickname(name) {
+          if (name === null) members.delete('${owner}');
+          else members.set('${owner}',{nickname:name,user:{id:'${owner}',globalName:'测试显示名'}});
+        }, pairSpeak(){ onSpeaker?.('${owner}'); onSpeaker?.('${friend}'); }, visitor(id='${friend}',channelId=roomId) {
+          const next = {id,channelId,guild};
+          members.set(id,{nickname:'港口月亮',user:{id}});
+          states.set(next.id,next);
+          client.emit('voiceStateUpdate',{channelId:null,guild},next);
+        }, sent: () => sent, typing: () => typing, commandReplies: () => commandReplies });
       await startPlugin(ctx, () => {
-        client = new EventEmitter();
+        client = new EventEmitter(); client.user={id:'${bot}'};
         client.login = async () => client.emit('raw', { t:'READY', d:{ user:{ bot:true, id:'${bot}' } } });
         client.destroy = async () => {};
         let firstLookup = true;
         client.channels = {cache:new Map(), async fetch(id) {
+          if(id===roomId) return {id,type:2,guild,permissionsFor:()=>({has:()=>true})};
           if (firstLookup) { firstLookup = false; await new Promise(resolve => setTimeout(resolve,100)); }
           return {id, guildId:'${server}',parentId:'${channel}',isThread:()=>id==='${thread}'}; }};
         client.rest = { async get() { return []; },
           async patch(path, {body}) { commandReplies.push(body.content); },
-          async post(path, {body}) {
+          async post(path, {body,files}) {
           if (path === '/applications/${bot}/commands') return {id:'${commandId}'};
           if (path.startsWith('/interactions/')) return;
           if (path.endsWith('/typing')) { typing.push(path); return; }
           if (path === '/users/@me/channels') return { type:1, id:'${dmChannel}', recipients:[{id:body.recipient_id}] };
-          sent.push({path, body});
+          sent.push({path, body, ...(files && {audio:files[0].data.toString("base64")})});
           return { id:'${dmChannel}', channel_id:path.split('/')[2] };
         } };
         return client;
-      }, async url => url.pathname.endsWith("large.png") ? new Response(Buffer.concat([Buffer.from("89504e470d0a1a0a","hex")], 5 * 1024 * 1024)) : url.pathname.endsWith(".gif") ? new Response("GIF89a") : new Response(Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/96kAAAAASUVORK5CYII=", "base64")));
+      }, async url => url.pathname.endsWith(".ogg") ? new Response(Buffer.from("${audio64}","base64")) : url.pathname.includes("/swatch-")
+        ? new Response(Buffer.from(${JSON.stringify(swatches.map(b=>b.toString('base64')))}[Number(url.pathname.split("swatch-")[1].split(".")[0])-1], "base64"))
+        : url.pathname.endsWith("large.png") ? new Response(Buffer.concat([Buffer.from("89504e470d0a1a0a","hex")], 5 * 1024 * 1024)) : url.pathname.endsWith(".gif") ? new Response("GIF89a") : new Response(Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/96kAAAAASUVORK5CYII=", "base64")), async()=>({connectRoom(room,group,signal){
+        joined.push(room.id);
+        signal.addEventListener('abort',()=>{onSpeaker=null;joined.push('left');});
+        return {ready:async()=>{},onSpeaker(fn){onSpeaker=fn;},capture:async id=>{if(id==='${owner}') await new Promise(resolve=>setTimeout(resolve,50)); return Buffer.from(id==='${friend}'?'RIFFguestWAVE':'RIFFtestWAVE');},
+          play:async audio=>{played.push(audio.toString('base64'));}};
+      }}));
     }`);
   // Migrate a saved pre-mode configuration without changing the owner's image preference.
   await mkdir(join(folder, 'data'), {recursive:true});
@@ -392,15 +460,26 @@ test('独立宿主进程：配置、网页续聊、频道/讨论串隔离、多�
     assert.equal(visionRequests.length,beforeMixed + 2);
     assert.equal(visionRequests.at(-1).messages[1].content[0].text, '这个是什么');
     assert.match(calls.at(-1), /渠道辅助识图/);
+    assert.deepEqual((await (await request(statusPath)).json()).imageReport, {original:[],described:[1],skipped:[]});
     nativeError = Error('429');
     assert.match(await sendAndRead({...media,id:fresh(83)}), /主模型未能完成看图/);
     assert.equal(visionRequests.length,beforeMixed + 2);
+    const failedNative = (await (await request(statusPath)).json()).imageReport;
+    assert.deepEqual(failedNative.skipped,[1]);
+    assert.match(failedNative.skippedText,/图1 · 主模型未能完成本轮回复/);
+    nativeError = new modelHttp.ModelImageInputUnsupportedError('unsupported image input');
+    truncateCaption = true;
+    await sendAndRead({...media,id:fresh(86)});
+    const failedCaption = (await (await request(statusPath)).json()).imageReport;
+    assert.deepEqual(failedCaption.original,[]);
+    assert.match(failedCaption.skippedText,/图1 · 图片识别结果被截断/);
+    truncateCaption = false;
     nativeError = undefined;
     await setAuto('');
     assert.equal(await sendAndRead({...media,id:fresh(84)}), '模拟直接看到了图');
     const only = nativeCalls.at(-1).messages.find(m => Array.isArray(m.content)).content;
     assert.doesNotMatch(only[0].text,/请看看这张图/);
-    assert.equal(visionRequests.length,beforeMixed + 2);
+    assert.equal(visionRequests.length,beforeMixed + 4);
   } else {
     assert.deepEqual(labels,['图1','图2']);
     assert.equal(nativeCalls.length,0);
@@ -440,19 +519,61 @@ test('独立宿主进程：配置、网页续聊、频道/讨论串隔离、多�
   const beforePhoto = (await service().sent()).length;
   const beforeAux = visionRequests.length;
   const beforeNative = nativeCalls.length;
-  await send({...media,id:fresh(105),attachments:Array.from({length:9}, () => ({...media.attachments[0]}))});
+  const pictures = swatches.map((bytes,i) => {
+    const id = fresh(200+i);
+    return {id,content_type:'image/png',filename:'swatch-'+(i+1)+'.png',size:bytes.length,
+      url:'https://cdn.discordapp.com/attachments/'+dmChannel+'/'+id+'/swatch-'+(i+1)+'.png'};
+  });
+  const dataUrls = swatches.map(b => 'data:image/png;base64,'+b.toString('base64'));
+  const imageUrls = parts => parts.filter(p=>p.type==='image_url').map(p=>p.image_url.url);
+  const nativeParts = () => nativeCalls.at(-1).messages.flatMap(m=>Array.isArray(m.content)?m.content:[]);
+  await send({...media,id:fresh(105),attachments:pictures});
   await delay(80);
   await send({...dm,id:fresh(106),content:'只看右下角'});
   await until(async () => (await service().sent()).length === beforePhoto+1);
   if (modelHttp.ModelImageInputUnsupportedError) {
     assert.equal(nativeCalls.length, beforeNative+1);
-    assert.equal(nativeCalls.at(-1).messages.flatMap(m=>Array.isArray(m.content)?m.content:[]).filter(p=>p.type==='image_url').length,9);
+    assert.deepEqual(imageUrls(nativeParts()), dataUrls);
     assert.ok(nativeCalls.at(-1).messages.some(m => typeof m.content === 'string' && m.content.includes('只看右下角')));
   } else {
     assert.equal(visionRequests.length,beforeAux+1);
     assert.match(visionRequests.at(-1).messages[1].content[0].text,/只看右下角/);
   }
 
+  const validIndices = [0,1,2,3,5,6,7,8];
+  const beforeBroken = (await service().sent()).length;
+  const mixedAlbum = pictures.map((picture,i) => i===4 ? {...picture,url:picture.url.replace('swatch-5.png','invalid.gif')} : picture);
+  const albumMessage = {...media,id:fresh(120),attachments:mixedAlbum};
+  await send(albumMessage);
+  await delay(80);
+  const question = '比较第一张和第九张的颜色';
+  await send({...dm,id:fresh(121),content:question});
+  await until(async () => (await service().sent()).length >= beforeBroken+2);
+  const responses = (await service().sent()).slice(beforeBroken);
+  assert.equal(responses.length,2);
+  assert.equal(responses.filter(row=>row.body.content.includes('图5的文件头')).length,1);
+  assert.ok(responses.every(row=>row.body.message_reference.message_id===albumMessage.id));
+  if (modelHttp.ModelImageInputUnsupportedError) {
+    assert.equal(nativeCalls.length,beforeNative+2);
+    assert.deepEqual(imageUrls(nativeParts()),validIndices.map(i=>dataUrls[i]));
+    assert.ok(nativeParts().some(part=>part.text?.includes('原图依次是图1、图2、图3、图4、图6、图7、图8、图9')));
+    assert.ok(nativeCalls.at(-1).messages.some(m=>typeof m.content==='string' && m.content.includes(question)));
+  } else {
+    assert.equal(visionRequests.length,beforeAux+2);
+    const parts = visionRequests.at(-1).messages[1].content;
+    assert.deepEqual(imageUrls(parts),validIndices.map(i=>dataUrls[i]));
+    assert.deepEqual(parts.filter(p=>p.type==='text').slice(1).map(p=>p.text),validIndices.map(i=>'图'+(i+1)));
+    assert.ok(parts[0].text.includes(question));
+  }
+
+  const report = (await (await request(statusPath)).json()).imageReport;
+  const ids = validIndices.map(i => i+1);
+  const {skippedText, ...routes} = report;
+  assert.match(skippedText, /图5 · 文件头无法识别/);
+  assert.deepEqual(routes, modelHttp.ModelImageInputUnsupportedError
+    ? {original:ids, described:[], skipped:[5]}
+    : {original:[], described:ids, skipped:[5]});
+  assert.match(await (await request(settings)).text(), /id="report-skipped">图5 · 文件头无法识别/);
   // A channel starts without the private timer. Keep generation open while a supplement arrives.
   let releaseChat;
   blockNextChat = new Promise(resolve => { releaseChat = resolve; });
@@ -479,5 +600,227 @@ test('独立宿主进程：配置、网页续聊、频道/讨论串隔离、多�
   assert.equal(calls.length,chatBefore+1);
   assert.match(calls.at(-1),/调时间之前[\s\S]*调时间之后/);
   assert.match(await (await request(settings)).text(),/name="dmQuietMs"[^>]+value="120"/);
+
+  const voice = {...dm, flags:8192, content:'', id:fresh(200), attachments:[{id:owner, size:200,
+    url:'https://cdn.discordapp.com/attachments/'+dmChannel+'/'+owner+'/voice.ogg',content_type:'audio/ogg'}]};
+  assert.match(await sendAndRead(voice), /私信语音转写已关闭/);
+  assert.equal(speechRequests.length,0);
+  assert.equal((await request('/plugins/discord/save',{...policy,sttModel:'chat',revision:await revision()})).status,400);
+  assert.equal((await request('/plugins/discord/save',{...policy,sttModel:'speech',revision:await revision()})).status,303);
+  assert.match(await (await request(settings)).text(),/value="speech" selected>Test Speech/);
+  await send({...voice,id:fresh(201),author:{id:friend}});
+  await send({...voice,id:fresh(202),guild_id:server,channel_id:channel});
+  await delay(400);
+  assert.equal(speechRequests.length,0);
+  const spoken = {...voice,id:fresh(203)};
+  const beforeSpeech = (await service().sent()).length;
+  await send(spoken);
+  await send({...dm,id:fresh(204),content:'不是太阳'});
+  await until(async () => (await service().sent()).length > beforeSpeech);
+  assert.equal((await service().sent()).length,beforeSpeech+1);
+  assert.match(calls.at(-1),/【语音转写】我说的是月亮[\s\S]*不是太阳/);
+  assert.deepEqual(speechRequests,[{model:'example-stt',audio:audio64,auth:'Bearer synthetic',format:'json'}]);
+  await app.close(); await open();
+  const replayBefore = (await service().sent()).length;
+  await send(spoken);
+  await delay(700);
+  assert.equal((await service().sent()).length,replayBefore);
+  assert.equal(speechRequests.length,1);
+  speechStatus = 503;
+  const broken = {...voice,id:fresh(205)};
+  await send(broken);
+  await send({...dm,id:fresh(206),content:'转写失败也要收到这句'});
+  await until(async () => (await service().sent()).length >= replayBefore+2);
+  const afterFail = (await service().sent()).slice(replayBefore);
+  assert.ok(afterFail.some(row=>row.body.message_reference.message_id===broken.id && row.body.content.includes('HTTP 503')));
+  assert.match(calls.at(-1),/转写失败也要收到这句/);
+
+  const setMode = (mode,model) => revision().then(rev=>request('/plugins/discord/save',
+    {...policy,voiceMode:mode,listeningModel:model,sttModel:'speech',revision:rev}));
+  const beforeSwitch = await (await request(settings)).text();
+  assert.match(beforeSwitch,/value="stt" selected>语音转写/);
+  assert.match(beforeSwitch,/value="omni">Test Omni/);
+  assert.equal(directRequests.length,0);
+  assert.equal((await setMode('direct','')).status,400);
+  assert.equal((await setMode('direct','chat')).status,400);
+  assert.equal((await setMode('direct','omni')).status,303);
+  const previousStt = speechRequests.length;
+  const directVoice = {...voice,id:fresh(207)};
+  await sendAndRead(directVoice);
+  assert.match(calls.at(-1),/【原声听取】她轻声说今天下雨了/);
+  assert.equal(directRequests.length,1);
+  assert.equal(directRequests[0].path,'/v1/chat/completions');
+  assert.deepEqual(directRequests[0].body.messages[1].content,[{type:'audio_url',audio_url:{url:'data:audio/ogg;base64,'+audio64}}]);
+  assert.equal(speechRequests.length,previousStt);
+  directStatus = 400;
+  assert.match(await sendAndRead({...voice,id:fresh(208)}),/HTTP 400/);
+  assert.equal(directRequests.length,2);
+  assert.equal(speechRequests.length,previousStt);
+  await app.close(); await open();
+  assert.match(await (await request(settings)).text(),/value="direct" selected/);
+  assert.equal((await setMode('stt','omni')).status,303);
+  await send(directVoice);
+  await delay(700);
+  assert.equal(directRequests.length,2);
+  assert.equal(speechRequests.length,previousStt);
+  speechStatus = 200;
+  await sendAndRead({...voice,id:fresh(209)});
+  assert.equal(speechRequests.length,previousStt+1);
+  assert.equal(directRequests.length,2);
+
+  assert.equal(synthesisRequests.length,0);
+  const setSpeech = async (ttsModel,ttsVoice,voiceMode='stt') => request('/plugins/discord/save',{
+    ...policy,voiceMode,listeningModel:'omni',sttModel:'speech',ttsModel,ttsVoice,revision:await revision()});
+  assert.equal((await setSpeech('speech','wrong-type')).status,400);
+  assert.equal((await setSpeech('synth','my-voice')).status,303);
+  await app.close(); await open();
+  assert.match(await (await request(settings)).text(),/value="synth" selected>Reply voice/);
+  const audioReply = {...voice,id:fresh(211)};
+  await sendAndRead(audioReply);
+  const sentAudio = (await service().sent()).at(-1);
+  assert.equal(sentAudio.audio,mp3.toString('base64'));
+  assert.equal(sentAudio.body.message_reference.message_id,audioReply.id);
+  assert.equal(sentAudio.body.content,undefined);
+  assert.deepEqual(synthesisRequests,[{auth:'Bearer synthetic',body:{
+    model:'test-tts',voice:'my-voice',input:'模拟回复',response_format:'mp3'}}]);
+  await sendAndRead({...dm,id:fresh(212),content:'只回文字'});
+  assert.equal(synthesisRequests.length,1);
+  await send(audioReply);
+  await delay(600);
+  assert.equal(synthesisRequests.length,1);
+  synthesisStatus = 503;
+  assert.equal(await sendAndRead({...voice,id:fresh(213)}),'模拟回复');
+  synthesisStatus = 200; invalidAudio = true;
+  assert.equal(await sendAndRead({...voice,id:fresh(214)}),'模拟回复');
+  invalidAudio = false; directStatus = 200;
+  assert.equal((await setSpeech('synth','','direct')).status,303);
+  const sttCount = speechRequests.length;
+  await sendAndRead({...voice,id:fresh(215)});
+  assert.equal(speechRequests.length,sttCount);
+  assert.equal(synthesisRequests.at(-1).body.voice,'provider-default');
+  assert.equal((await service().sent()).at(-1).audio,mp3.toString('base64'));
+  assert.equal((await setSpeech('','','direct')).status,303);
+  assert.equal(await sendAndRead({...voice,id:fresh(216)}),'模拟回复');
+  assert.equal(synthesisRequests.length,4);
+
+  const room='100000000000001234';
+  const roomSettings = {...policy,voiceMode:'stt',sttModel:'speech',ttsModel:'synth',callChannel:room};
+  assert.equal((await request('/plugins/discord/save',{...roomSettings,ttsModel:'',revision:await revision()})).status,400);
+  assert.equal((await request('/plugins/discord/save',{...roomSettings,revision:await revision()})).status,303);
+  const dial = () => sendAndRead({...dm,id:fresh(540),content:'鲸鲸通话'});
+  await send({...dm,id:fresh(541),author:{id:friend},content:'鲸鲸通话'});
+  await delay(60);
+  assert.deepEqual(await service().joined(),[]);
+  assert.match(await dial(),/已接通/);
+  assert.match(await dial(),/正在连接或已接通/);
+  const speechBeforeCall = speechRequests.length;
+  await service().speak(friend);
+  await delay(60);
+  assert.equal(speechRequests.length,speechBeforeCall);
+  await service().nickname('港口月亮');
+  await service().speak(owner);
+  await until(async()=>(await service().played()).length===1);
+  assert.equal((await service().played())[0],mp3.toString('base64'));
+  assert.match(calls.at(-1),/【语音通话】我说的是月亮/);
+  assert.match(calls.at(-1),/"nickname":"港口月亮"/);
+  assert.ok(calls.at(-1).includes('"sender":"'+owner+'"'));
+  assert.doesNotMatch(calls.at(-1),/网页私信暗号/);
+  assert.equal(speechRequests.length,speechBeforeCall+1);
+  assert.match(await sendAndRead({...dm,id:fresh(542),content:'鲸鲸挂断'}),/已挂断/);
+  assert.deepEqual(await service().joined(),[room,'left']);
+  assert.equal((await request('/plugins/discord/save',{...roomSettings,voiceMode:'direct',listeningModel:'omni',revision:await revision()})).status,303);
+  const sttBeforeDirectCall = speechRequests.length;
+  const playCount = (await service().played()).length;
+  await service().nickname(null);
+  assert.match(await sendAndRead({...dm,id:fresh(545),author:{id:owner,global_name:'拨号时的名字'},content:'鲸鲸通话'}),/已接通/);
+  await service().speak(owner);
+  await until(async()=>(await service().played()).length===playCount+1);
+  // The caller name is the fallback when this connection has no cached member.
+  assert.match(calls.at(-1),/"nickname":"拨号时的名字"/);
+  assert.ok(directRequests.at(-1).body.messages[1].content[0].audio_url.url.startsWith('data:audio/wav;base64,'));
+  assert.equal(speechRequests.length,sttBeforeDirectCall);
+  await service().visitor();
+  await until(async()=>(await service().sent()).at(-1).body.content.includes('通话已结束'));
+  assert.match(await dial(),/独自进入/);
+  await service().speak(owner);
+  await delay(60);
+  assert.equal(speechRequests.length,sttBeforeDirectCall);
+
+  const groupDial = () => sendAndRead({...dm,id:fresh(546),content:'鲸鲸组队通话'});
+  assert.match(await groupDial(),/填写至少一位好友/);
+  assert.equal((await request('/plugins/discord/save',{...roomSettings,callGuest:owner,revision:await revision()})).status,400);
+  assert.equal((await request('/plugins/discord/save',{...roomSettings,callGuest:friend,revision:await revision()})).status,303);
+  assert.match(await (await request(settings)).text(),new RegExp('name="callGuest"[^>]*>'+friend+'</textarea>'));
+  assert.match(await dial(),/独自进入/);
+  assert.match(await groupDial(),/组队通话已接通/);
+  await service().nickname('港口月亮');
+  const firstGroup = calls.length;
+  const groupPlays = (await service().played()).length;
+  await service().pairSpeak();
+  await until(async()=>(await service().played()).length===groupPlays+2);
+  assert.equal(calls.length,firstGroup+2);
+  assert.ok(calls[firstGroup].includes('"sender":"'+owner+'"'));
+  assert.match(calls[firstGroup],/"nickname":"港口月亮"/);
+  assert.doesNotMatch(calls[firstGroup],/拨号时的名字|轻声说今天下雨|网页私信暗号/);
+  assert.equal(calls[firstGroup].split('【语音通话】我说的是月亮').length-1,1);
+  assert.ok(calls.at(-1).includes('"sender":"'+friend+'"'));
+  assert.match(calls.at(-1),/【语音通话】我说的是月亮/);
+  assert.match(calls.at(-1),/【语音通话】好友想去看海/);
+  // Cancel both the slow first capture and the queued second one when an outsider joins.
+  await service().pairSpeak();
+  await service().visitor(channel);
+  await until(async()=>(await service().sent()).at(-1).body.content.includes('通话已结束'));
+  assert.match(await groupDial(),/都在通话好友名单/);
+  await delay(200);
+  assert.equal(calls.length,firstGroup+2);
+  assert.equal((await service().played()).length,groupPlays+2);
+  await service().visitor(channel,null);
+  assert.match(await groupDial(),/组队通话已接通/);
+  await service().visitor(friend,null);
+  await until(async()=>(await service().sent()).at(-1).body.content.includes('通话已结束'));
+  assert.match(await groupDial(),/至少一位名单中的好友/);
+  assert.match(await dial(),/已接通/);
+
+  const guests = [friend, '100000000000000041', '100000000000000042', '100000000000000043'];
+  const saveGuests = async ids => request('/plugins/discord/save',{...roomSettings,callGuest:ids.join('\n'),revision:await revision()});
+  assert.equal((await saveGuests([...guests, channel])).status,400);
+  assert.equal((await saveGuests([...guests.slice(0,3), 'oops'])).status,400);
+  assert.equal((await saveGuests(guests)).status,303);
+  // With four allowed friends, the original pair can still resume its dev.6 conversation.
+  await service().visitor(friend);
+  assert.match(await groupDial(),/共 2 人/);
+  const pairPlays = (await service().played()).length;
+  await service().speak(owner);
+  await until(async()=>(await service().played()).length===pairPlays+1);
+  assert.match(calls.at(-1),/好友想去看海/);
+  for (const [index,guest] of guests.slice(1).entries()) {
+    await service().visitor(guest);
+    await until(async()=>(await service().sent()).at(-1).body.content.includes('通话已结束'));
+    assert.match(await groupDial(),new RegExp('共 '+(index+3)+' 人'));
+  }
+
+  const speakers = [owner,...guests];
+  const beforeFive = calls.length;
+  const fivePlays = (await service().played()).length;
+  for (const speaker of speakers) await service().speak(speaker);
+  await until(async()=>(await service().played()).length===fivePlays+5);
+  assert.equal(calls.length,beforeFive+5);
+  assert.doesNotMatch(calls[beforeFive],/好友想去看海/);
+  for (const [index,speaker] of speakers.entries()) {
+    const turn = calls[beforeFive+index];
+    assert.equal(Array.from(turn.matchAll(/"sender":"([0-9]+)"/g)).at(-1)?.[1],speaker);
+  }
+  await service().visitor(channel);
+  await until(async()=>(await service().sent()).at(-1).body.content.includes('通话已结束'));
+  assert.match(await groupDial(),/都在通话好友名单/);
+  await service().visitor(channel,null);
+
+  // Reordering the saved list keeps the five-person conversation and its history.
+  assert.equal((await saveGuests(guests.toReversed())).status,303);
+  assert.match(await groupDial(),/共 5 人/);
+  const resumedPlays = (await service().played()).length;
+  await service().speak(owner);
+  await until(async()=>(await service().played()).length===resumedPlays+1);
+  for (const guest of guests) assert.ok(calls.at(-1).includes('"sender":"'+guest+'"'));
 
 });

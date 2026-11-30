@@ -119,7 +119,7 @@ export async function describePictures(ctx, {model, reasoning, timeoutSeconds, s
 }
 
 // Successful observations must stay identical across redelivery because the host deduplicates by message ID.
-export async function imageNote({ ctx, account, channel, input, images, attachments = images, sendAttachmentNotice, model, direct = false, reasoning = 'model', timeoutSeconds = 120, limitMiB = defaultImageLimitMiB, signal, busy = false, download = fetch, startTyping }) {
+export async function imageNote({ ctx, account, channel, input, images, attachments = images, sendAttachmentNotice, onPrepared, model, direct = false, reasoning = 'model', timeoutSeconds = 120, limitMiB = defaultImageLimitMiB, signal, busy = false, download = fetch, startTyping }) {
   const limit = Math.floor(limitMiB * 1024 * 1024);
   const file = 'image-receipts/' + account + '/' + channel + '/' + input.messageId + '.json';
   const previous = await ctx.config.read(file);
@@ -169,6 +169,7 @@ export async function imageNote({ ctx, account, channel, input, images, attachme
   const unknownFormats = [];
   const oversized = [];
   const failedDownloads = [];
+  const reasons = {};
   const eligible = [];
   const overflow = [];
   const nativeOverflow = [];
@@ -189,6 +190,7 @@ export async function imageNote({ ctx, account, channel, input, images, attachme
     state = 'skipped';
   } else if (busy) {
     note = '图片识别正忙，请稍后重新发送这条消息。';
+    for (const {format} of eligible) reasons[format.number] = note;
   } else {
     let stage = '下载图片';
     let timeout;
@@ -218,9 +220,12 @@ export async function imageNote({ ctx, account, channel, input, images, attachme
         } catch (error) {
           signal.throwIfAborted();
           if (error instanceof ImageSizeError) oversized.push(number);
-          else if (error instanceof ImageFormatError) unknownFormats.push('图' + number);
-          else if (timeout.aborted || error?.name === 'TimeoutError') failedDownloads.push(stage + '超时');
-          else failedDownloads.push(stage + '失败');
+          else if (error instanceof ImageFormatError) unknownFormats.push(number);
+          else {
+            const timedOut = timeout.aborted || error?.name === 'TimeoutError';
+            failedDownloads.push(stage + (timedOut ? '超时' : '失败'));
+            reasons[number] = timedOut ? '下载超时，请单独重发。' : '下载失败，请单独重发。';
+          }
         }
       }
       if (!forDescription.length) {
@@ -241,6 +246,11 @@ export async function imageNote({ ctx, account, channel, input, images, attachme
       stopTyping?.();
     }
   }
+  const described = state === 'done' ? forDescription.map(p => p.number) : [];
+  if (state === 'failed') {
+    // At this stage note is a local, fixed failure message; never expose captions or provider errors.
+    for (const picture of forDescription) reasons[picture.number] = note;
+  }
   const notices = [];
   if (native.length) {
     if (forDescription.length && state !== 'done') {
@@ -256,12 +266,14 @@ export async function imageNote({ ctx, account, channel, input, images, attachme
   }
   const unavailable = [];
   if (oversized.length) {
+    for (const n of oversized) reasons[n] = '超过单图上限 ' + limitMiB + ' MiB，请压缩后重发。';
     const labels = oversized.sort((a,b) => a-b).map(n => '图' + n).join('、');
     notices.push(labels + '超过 ' + limitMiB + ' MiB（当前模型的单图上限），已跳过。请压缩后单独重发。');
     unavailable.push(labels + '超过 ' + limitMiB + ' MiB，未送入识图模型，内容未知。');
   }
   if (unknownFormats.length) {
-    const detail = unknownFormats.join('、') + '的文件头未识别为 PNG、JPEG 或 WebP';
+    for (const n of unknownFormats) reasons[n] = '文件头无法识别，请转成 PNG、JPEG 或 WebP 后重发。';
+    const detail = unknownFormats.map(n => '图'+n).join('、') + '的文件头未识别为 PNG、JPEG 或 WebP';
     notices.push(detail + '，请转成 PNG、JPEG 或 WebP 后重发。');
     unavailable.push(detail + '，内容未知。');
   }
@@ -271,6 +283,7 @@ export async function imageNote({ ctx, account, channel, input, images, attachme
     [helperOverflow, '超出本条消息辅助转述的 96 MiB 总上限']
   ]) {
     if (!numbers.length) continue;
+    for (const n of numbers) reasons[n] = reason + '，请分条重发。';
     const detail = numbers.map(n => '图' + n).join('、') + reason;
     notices.push(detail + '，请分条重发这些图。');
     unavailable.push(detail + '，内容未知。');
@@ -298,5 +311,12 @@ export async function imageNote({ ctx, account, channel, input, images, attachme
     record.noticeSent = (previous.attachmentNotice ?? previous.sizeNotice) === record.attachmentNotice && previous.noticeSent === true;
   }
   await ctx.config.save(file, record);
+  signal.throwIfAborted();
+  if (onPrepared) {
+    const original = native.map(p => p.number);
+    const handled = new Set([...original, ...described]);
+    const skipped = [...formats.map(f => f.number), ...overflow].filter(n => !handled.has(n));
+    onPrepared({original, described, skipped, reasons});
+  }
   return result(record);
 }

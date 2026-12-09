@@ -205,9 +205,9 @@ export function setupPage(ctx, api) {
     <div class="field"><label for="callGuest">通话好友 ID（最多 4 位）</label><div><textarea id="callGuest" name="callGuest" rows="4" aria-describedby="guest-help">${escape(c.callGuest || '')}</textarea>
     <small id="guest-help">每行填一位好友的 Discord 用户 ID。告诉到场的好友语音会交给模型处理。你和 1 至 4 位好友到场后，/鲸鲸 加入 会按在场成员开启组队通话。五人满组时请给鲸鲸留第六个频道位置。留空仅可一对一通话。</small></div></div>
     <label class="check"><input name="callOnName" type="checkbox" aria-describedby="wake-help" ${c.callOnName ? 'checked' : ''}>多人通话时，叫到她的名字才回应</label>
-    <p class="help" id="wake-help">默认使用所选聊天人格的名字。把名字放在句首，例如「鱼宝，你觉得呢？」。朋友互聊时仍会经过语音模型。一对一时照常回应。</p>
+    <p class="help" id="wake-help">默认使用所选聊天人格的名字。把名字放在句首，例如「鱼宝，你觉得呢？」。她答完后，刚才提问的人可在 15 秒内直接追问。朋友互聊时仍会经过语音模型。一对一时照常回应。</p>
     <div class="field"><label for="callAliases">也可以这样叫她</label><div><textarea id="callAliases" name="callAliases" rows="2" aria-describedby="alias-help">${escape(c.callAliases || '')}</textarea>
-    <small id="alias-help">可选，每行一个昵称。人格没有名字时，请至少填一个。</small></div></div>
+    <small id="alias-help">可选，每行一个昵称。播报中叫她的名字或昵称说「等一下」即可喊停。人格没有名字时，请至少填一个。</small></div></div>
     <label class="check"><input name="finishReplyOnJoin" type="checkbox" aria-describedby="playback-help" ${c.finishReplyOnJoin ? 'checked' : ''}>让新加入的好友听完当前回复</label>
     <p class="help" id="playback-help">默认在好友加入时停止当前播报。勾选后，新进房的好友也会听到上一段对话的回复结尾。好友离开时，鲸鲸会对留在房里的人说完。</p>
     </div></section>

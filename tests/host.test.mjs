@@ -59,7 +59,7 @@ test('独立宿主进程：配置、网页续聊、频道/讨论串隔离、多�
   const synthesisRequests = [];
   const mp3 = Buffer.from("SUQzBAAAAAAAIlRTU0UAAAAOAAADTGF2ZjYxLjcuMTAzAAAAAAAAAAAAAAD/8yjEAAAAA0gAAAAATEFNRTMuMTAwVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVUxBTUUzLjEwMFVVVVVVVVVVVVX/8yjEOwAAA0gAAAAAVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVX/8yjEdgAAA0gAAAAAVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVX/8yjEsQAAA0gAAAAAVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVX/8yjExAAAA0gAAAAAVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVU=","base64");
   let synthesisStatus = 200, invalidAudio = false;
-  let spokenLine, directLine;
+  let spokenLine, directLine, holdSpeechResult;
   let directStatus = 200;
   config.personas.whale.name = '小小鱼';
   let speechStatus = 200;
@@ -78,6 +78,7 @@ test('独立宿主进程：配置、网页续聊、频道/讨论串隔离、多�
       speechRequests.push({model:form.get('model'), audio:Buffer.from(await form.get('file').arrayBuffer()).toString('base64'),
         auth:req.headers.authorization, format:form.get('response_format')});
       await delay(100);
+      await holdSpeechResult;
       res.writeHead(speechStatus,{'Content-Type':'application/json'});
       return res.end(JSON.stringify({text:spokenLine ?? (Buffer.from(await form.get('file').arrayBuffer()).toString() === 'RIFFguestWAVE' ? '好友想去看海' : '我说的是月亮')}));
     }
@@ -155,7 +156,7 @@ test('独立宿主进程：配置、网页续聊、频道/讨论串隔离、多�
     import { EventEmitter } from 'node:events';
     import { startPlugin } from './plugin.mjs';
     export async function apply(ctx) {
-      let client, onSpeaker;
+      let client, onSpeaker, holdNext = false, finishAudio, stopped = 0;
       const roomId = '100000000000001234';
       const states = new Map([['${owner}',{id:'${owner}',channelId:roomId}]]);
       const members = new Map();
@@ -163,7 +164,8 @@ test('独立宿主进程：配置、网页续聊、频道/讨论串隔离、多�
       const joined = [], played = [];
       const sent = [], commandReplies = [], typing = [];
       ctx.provide('discord-test', { emit(packet) { client.emit('raw', packet); }, speak(id){onSpeaker?.(id);},
-        played:()=>played, joined:()=>joined, nickname(name) {
+        played:()=>played, joined:()=>joined, holdAudio(){holdNext=true;}, finishAudio(){finishAudio?.();},
+        playbackStatus:()=>({playing:Boolean(finishAudio),stopped}), nickname(name) {
           if (name === null) members.delete('${owner}');
           else members.set('${owner}',{nickname:name,user:{id:'${owner}',globalName:'测试显示名'}});
         }, pairSpeak(){ onSpeaker?.('${owner}'); onSpeaker?.('${friend}'); }, visitor(id='${friend}',channelId=roomId) {
@@ -199,7 +201,16 @@ test('独立宿主进程：配置、网页续聊、频道/讨论串隔离、多�
         joined.push(room.id);
         signal.addEventListener('abort',()=>{onSpeaker=null;joined.push('left');});
         return {ready:async()=>{},onSpeaker(fn){onSpeaker=fn;},capture:async id=>{if(id==='${owner}') await new Promise(resolve=>setTimeout(resolve,50)); return Buffer.from(id==='${friend}'?'RIFFguestWAVE':'RIFFtestWAVE');},
-          isPlaying:()=>false,play:async audio=>{played.push(audio.toString('base64'));}};
+          isPlaying:()=>Boolean(finishAudio),play:async (audio,delivery)=>{
+            played.push(audio.toString('base64'));
+            if (!holdNext) return;
+            holdNext=false;
+            await new Promise((resolve,reject)=>{
+              const stop=()=>{stopped++;finishAudio=null;reject(delivery.reason);};
+              finishAudio=()=>{delivery.removeEventListener('abort',stop);finishAudio=null;resolve();};
+              delivery.addEventListener('abort',stop,{once:true});
+            });
+          }};
       }}));
     }`);
   // Migrate a saved pre-mode configuration without changing the owner's image preference.
@@ -851,9 +862,50 @@ test('独立宿主进程：配置、网页续聊、频道/讨论串隔离、多�
   await say(owner,'鱼宝，你觉得呢？',true);
   assert.match(calls.at(-1),/昨天和小小鱼聊过火锅/);
   assert.ok(calls.at(-1).includes(friend));
+  await say(friend,'那明天呢？',false);
+  await say(owner,'那明天呢？',true);
+  await service().holdAudio();
+  await say(owner,'鱼宝，继续讲讲',true);
+  const stopBaseline = (await service().playbackStatus()).stopped;
+  assert.ok((await service().playbackStatus()).playing);
+  await say(friend,'我昨天跟鱼宝说等一下',false);
+  assert.ok((await service().playbackStatus()).playing);
+  // A friend with a queued remark can still stop the same playback.
+  await say(friend,'小小鱼等一下',false);
+  assert.deepEqual(await service().playbackStatus(),{playing:false,stopped:stopBaseline+1});
+  await say(owner,'那后来呢？',false);
+  // The original asker can interrupt their own reply as well.
+  await service().holdAudio();
+  await say(owner,'鱼宝，讲个故事',true);
+  await say(owner,'鱼宝，停一下',false);
+  assert.equal((await service().playbackStatus()).stopped,stopBaseline+2);
+  // A slow recognition from the previous playback must not stop the next one.
+  await service().holdAudio();
+  await say(owner,'鱼宝，再讲一段',true);
+  await say(friend,'小小鱼，你觉得呢？',false);
+  const heardBeforeLate = speechRequests.length, playedBeforeLate = (await service().played()).length;
+  const late = Promise.withResolvers();
+  holdSpeechResult = late.promise;
+  try {
+    spokenLine = '鱼宝，等一下';
+    await service().speak(friend);
+    await until(()=>speechRequests.length === heardBeforeLate+1);
+    await service().holdAudio();
+    await service().finishAudio();
+    await until(async()=>(await service().played()).length === playedBeforeLate+1);
+    late.resolve();
+    await delay(200);
+    assert.deepEqual(await service().playbackStatus(),{playing:true,stopped:stopBaseline+2});
+  } finally {
+    late.resolve();
+    holdSpeechResult = undefined;
+    await service().finishAudio();
+  }
+  await say(owner,'鱼宝，你还在吗？',true);
   await say(friend,'还未提起的暗号是苹果冻',false);
   await service().visitor(friend,null);
   await service().visitor(friend);
+  await say(owner,'那后天呢？',false);
   await say(owner,'小小鱼，你在吗？',true);
   assert.doesNotMatch(calls.at(-1),/苹果冻/);
   await service().visitor(friend,null);
@@ -875,6 +927,16 @@ test('独立宿主进程：配置、网页续聊、频道/讨论串隔离、多�
   assert.equal(directRequests.length,beforeDirect+1);
   assert.match(calls.at(-1),/语气轻快/);
   assert.match(directRequests.at(-1).body.messages[0].content,/原话/);
+  await service().holdAudio();
+  directLine = '那明天呢？';
+  await service().speak(friend);
+  await until(async()=>(await service().playbackStatus()).playing);
+  const beforeStop = calls.length;
+  directLine = '鱼宝，等一下！';
+  await service().speak(friend);
+  await until(async()=>!(await service().playbackStatus()).playing);
+  assert.equal(calls.length,beforeStop);
+  assert.equal(directRequests.length,beforeDirect+3);
   assert.equal(speechRequests.length,beforeStt);
 
 });

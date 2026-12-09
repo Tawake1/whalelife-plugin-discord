@@ -10,17 +10,35 @@ export function callAliases(input = '') {
   return names;
 }
 
-export function directlyAddressed(speech, names) {
+function addressedTails(speech, names) {
   const line = normalize(speech);
   const greeting = /^(?:嘿|嗨|喂|诶|哎|hey\b|hi\b)[\s,，、!！]*/iu;
-  return [line, line.replace(greeting, '')].some(start => names.some(value => {
-    const name = normalize(value);
-    if (!name || !start.startsWith(name)) return false;
-    const tail = start.slice(name.length).trimStart();
-    // A pause after the name, or a recognizable request when STT omitted punctuation.
-    return !tail || /^[,、。.!！?？:：]/u.test(tail) ||
-      /^(?:你|您|请|帮我|帮忙|在吗|在不在|能不能|可以帮|觉得呢)/u.test(tail);
-  }));
+  const tails = [];
+  for (const start of [line, line.replace(greeting, '')]) {
+    for (const value of names) {
+      const name = normalize(value);
+      if (name && start.startsWith(name)) tails.push(start.slice(name.length).trimStart());
+    }
+  }
+  return tails;
+}
+
+export function directlyAddressed(speech, names) {
+  return addressedTails(speech, names).some(tail => !tail || /^[,、。.!！?？:：]/u.test(tail) ||
+    /^(?:你|您|请|帮我|帮忙|在吗|在不在|能不能|可以帮|觉得呢)/u.test(tail));
+}
+
+export function asksToStop(speech, names) {
+  return addressedTails(speech, names).some(tail =>
+    /^(?:请)?(?:等一下|等一等|等等|稍等一下|先停一下|停一下|暂停一下|先别说了|先停下|暂停|停下)(?:吧|好吗)?$/u.test(
+      tail.replace(/[\s,、。.!?:]/gu, '')));
+}
+
+export function isFollowUp(speech, invitation, sender, startedAt) {
+  if (invitation?.sender !== sender || startedAt < invitation.from || startedAt >= invitation.from + 15000) return false;
+  const line = normalize(speech);
+  return /[?]$/u.test(line) || /(?:吗|么|呢|如何|怎么样|为什么|怎么办)[。.!]*$/u.test(line) ||
+    /^(?:那|那么|所以)?(?:为什么|怎么|什么时候|有没有|能不能|可不可以|what\b|why\b|how\b)/iu.test(line);
 }
 
 export function createCallContext() {

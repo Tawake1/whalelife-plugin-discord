@@ -201,9 +201,11 @@ export function setupPage(ctx, api) {
     <p class="help" id="reply-help">使用此选项前，请在 Discord Developer Portal → Bot 开启 Message Content Intent。</p></div>
     <div class="card"><h3>语音通话</h3>
     <div class="field"><label for="callChannel">语音频道 ID</label><div><input id="callChannel" name="callChannel" inputmode="numeric" value="${escape(c.callChannel || '')}" aria-describedby="call-help">
-    <small id="call-help">留空关闭通话。填写后，先独自进入该频道，再私信发「鲸鲸通话」。发「鲸鲸挂断」或离开频道即可结束。语音模型在「消息接收」中设置。</small></div></div>
+    <small id="call-help">留空关闭通话。进入该频道后，在同一服务器的文字频道使用 /鲸鲸 加入，使用 /鲸鲸 离开 即可挂断。只有允许私信的用户可操作。语音模型在「消息接收」中设置。</small></div></div>
     <div class="field"><label for="callGuest">通话好友 ID（最多 4 位）</label><div><textarea id="callGuest" name="callGuest" rows="4" aria-describedby="guest-help">${escape(c.callGuest || '')}</textarea>
-    <small id="guest-help">每行填一位好友的 Discord 用户 ID。告诉到场的好友语音会交给模型处理。你和 1 至 4 位好友进入指定频道后，由你私信发「鲸鲸组队通话」。五人满组时请给鲸鲸留第六个频道位置。留空仅可一对一通话。</small></div></div>
+    <small id="guest-help">每行填一位好友的 Discord 用户 ID。告诉到场的好友语音会交给模型处理。你和 1 至 4 位好友到场后，/鲸鲸 加入 会按在场成员开启组队通话。五人满组时请给鲸鲸留第六个频道位置。留空仅可一对一通话。</small></div></div>
+    <label class="check"><input name="finishReplyOnJoin" type="checkbox" aria-describedby="playback-help" ${c.finishReplyOnJoin ? 'checked' : ''}>让新加入的好友听完当前回复</label>
+    <p class="help" id="playback-help">默认在好友加入时停止当前播报。勾选后，新进房的好友也会听到上一段对话的回复结尾。好友离开时，鲸鲸会对留在房里的人说完。</p>
     </div></section>
     <section id="vision">${heading('vision')}<div class="card">
     <div class="image-report"><strong>最近一条图片消息</strong>
@@ -243,6 +245,7 @@ export function setupPage(ctx, api) {
     try {
       const f = await fields(req);
       await api.save(f.revision, { enabled: f.enabled === 'on', persona: f.persona,
+        finishReplyOnJoin:f.callGuest === undefined ? Boolean(api.state().config.finishReplyOnJoin) : f.finishReplyOnJoin === 'on',
         callGuest:(f.callGuest ?? api.state().config.callGuest ?? '').trim(),
         callChannel:(f.callChannel ?? api.state().config.callChannel ?? '').trim(),
         ttsModel:f.ttsModel ?? api.state().config.ttsModel ?? '', ttsVoice:(f.ttsVoice ?? api.state().config.ttsVoice ?? '').trim(),

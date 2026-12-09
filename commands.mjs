@@ -18,36 +18,62 @@ const definition = {
   }))
 };
 
-export async function registerCommand(rest, account, signal) {
+export const voiceCommand = {
+  name: '鲸鲸', description: '邀请鲸鲸加入或离开语音通话',
+  type: ApplicationCommandType.ChatInput, contexts: [0], integration_types: [0],
+  options: [
+    {type: ApplicationCommandOptionType.Subcommand, name:'加入', description:'邀请鲸鲸加入你所在的指定语音房'},
+    {type: ApplicationCommandOptionType.Subcommand, name:'离开', description:'结束鲸鲸在本服务器的通话'}
+  ]
+};
+
+export async function registerCommand(rest, account, signal, command = definition, create = true) {
   const route = Routes.applicationCommands(account);
   const existing = (await rest.get(route, { signal })).find(
-    item => item.name === definition.name && item.type === definition.type);
+    item => item.name === command.name && item.type === command.type);
   if (existing) {
-    const matches = existing.description === definition.description &&
-      existing.options?.length === subcommands.length &&
-      definition.options.every(expected => existing.options.some(option =>
+    const matches = existing.description === command.description &&
+      existing.options?.length === command.options.length &&
+      command.options.every(expected => existing.options.some(option =>
         option.type === expected.type && option.name === expected.name && !option.options?.length));
-    if (!matches) throw Error('此 Bot 已有其他用途的 /whale 命令');
+    if (!matches) {
+      if (!create) return;
+      throw Error('此 Bot 已有其他用途的 /' + command.name + ' 命令');
+    }
     return existing.id;
   }
-  const created = await rest.post(route, { body: definition, signal });
+  if (!create) return;
+  const created = await rest.post(route, { body: command, signal });
   if (!snowflake(created.id)) throw Error('Discord 未确认命令注册');
   return created.id;
 }
 
-export async function handleCommand(event, { rest, commandId, account, signal, serial, getConfig, channelManager, savePaused }) {
-  if (!commandId || event.type !== InteractionType.ApplicationCommand || event.application_id !== account ||
-      event.data?.id !== commandId || event.data.type !== definition.type || event.data.name !== 'whale' ||
-      !snowflake(event.id) || !event.token) return;
+export async function handleCommand(event, { rest, commandId, voiceCommandId, calls, account, signal, serial, getConfig, channelManager, savePaused }) {
+  const voice = event.data?.name === voiceCommand.name;
+  const expectedId = voice ? voiceCommandId : commandId;
+  if (!expectedId || event.type !== InteractionType.ApplicationCommand || event.application_id !== account ||
+      event.data?.id !== expectedId || event.data.type !== ApplicationCommandType.ChatInput ||
+      (!voice && event.data.name !== definition.name) || !snowflake(event.id) || !event.token) return;
 
-  // Begin the three-second acknowledgement immediately. Apply accepted actions in arrival order.
   const ack = rest.post(Routes.interactionCallback(event.id, event.token), {
     auth: false, signal, body: { type: InteractionResponseType.DeferredChannelMessageWithSource,
       data: { flags: MessageFlags.Ephemeral } }
   }).then(() => true, () => false);
-  const result = await serial(async () => {
+
+  async function execute() {
     if (!await ack) return;
     signal.throwIfAborted();
+    if (voice) {
+      const sender = event.member?.user?.id;
+      if (!snowflake(event.guild_id) || !snowflake(sender) || sender !== getConfig().owner)
+        return '只有配置中允许私信的用户可以控制服务器通话。';
+      const option = event.data.options?.[0];
+      if (event.data.options?.length !== 1 || option?.type !== ApplicationCommandOptionType.Subcommand ||
+          !voiceCommand.options.some(item => item.name === option.name)) return '请选择 /鲸鲸 加入 或 /鲸鲸 离开。';
+      if (!calls) return '请先在 WhaleLife 的「消息接收 → 群聊」中设置语音通话频道。';
+      const nickname = event.member.nick || event.member.user.global_name || event.member.user.username;
+      return calls.serverControl({sender,messageId:event.id,senderProfile:{nickname}},event.guild_id,option.name);
+    }
     const channel = event.channel_id;
     const config = getConfig();
     if (!snowflake(event.guild_id) || !snowflake(channel) || !await allowedChannel(config, event.guild_id, channel, channelManager))
@@ -69,7 +95,9 @@ export async function handleCommand(event, { rest, commandId, account, signal, s
       catch { return '保存失败，请重试或在 WhaleLife 控制台检查插件。'; }
     }
     return pause ? '已暂停当前位置的新消息。使用 /whale resume 恢复。' : '已恢复。直接 @鲸鲸 或回复她的消息即可聊天。';
-  });
+  }
+  // A leave command can cancel a connecting call without waiting for the voice handshake.
+  const result = await (voice ? execute() : serial(execute));
   if (result) await rest.patch(Routes.webhookMessage(account, event.token), {
     auth: false, signal, body: { content: result, allowed_mentions: { parse: [] } }
   });

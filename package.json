@@ -1,6 +1,6 @@
 {
   "name": "whalelife-plugin-discord",
-  "version": "0.7.0",
+  "version": "0.7.1-dev.2",
   "description": "WhaleLife 的 Discord 私信、频道聊天与语音通话插件",
   "private": true,
   "type": "module",

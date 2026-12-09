@@ -23,12 +23,13 @@ export function connectRoom(channel, group, signal, lost) {
     ready: () => entersState(connection, VoiceConnectionStatus.Ready,
       AbortSignal.any([signal,AbortSignal.timeout(20000)])),
     onSpeaker: fn => connection.receiver.speaking.on('start',fn),
-    capture: id => recordSpeech(connection.receiver.subscribe(id,{end:{behavior:EndBehaviorType.AfterSilence,duration:800}}),signal),
+    isPlaying: () => player.state.status === AudioPlayerStatus.Playing && player.state.resource.playbackDuration > 0,
+    capture: (id,turnSignal) => recordSpeech(connection.receiver.subscribe(id,{end:{behavior:EndBehaviorType.AfterSilence,duration:800}}),turnSignal),
     async play(data, deliverySignal) {
       deliverySignal.throwIfAborted();
       const source = Readable.from(playbackPcm(data,deliverySignal),{objectMode:false});
       const resource = createAudioResource(source,{inputType:StreamType.Raw});
-      const stop = () => { player.stop(true); source.destroy(); };
+      const stop = () => { if (player.state.resource === resource) player.stop(true); source.destroy(); };
       const deadline = AbortSignal.any([deliverySignal,AbortSignal.timeout(250000)]);
       deadline.addEventListener('abort',stop,{once:true});
       try {

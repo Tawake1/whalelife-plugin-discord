@@ -5,7 +5,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { randomUUID } from 'node:crypto';
 import { Events } from 'discord.js';
 import { allowedChannel, deliver, incoming, snowflake, startImageTyping } from './transport.mjs';
-import { registerCommand, handleCommand } from './commands.mjs';
+import { registerCommand, handleCommand, voiceCommand } from './commands.mjs';
 import { attachmentHint, describePictures, hostImageLimitMiB, imageAttachments, imageLimitFor, imageNote, maxImageLimitMiB, validImageLimit } from './images.mjs';
 import { expiredImage, scheduleReceiptCleanup } from './receipts.mjs';
 import { incomingTurns, defaultQuietMs, minQuietMs, maxQuietMs } from './incoming-turns.mjs';
@@ -13,7 +13,7 @@ import { acceptsVoice, listeningConnection, synthesisConnection, synthesizeReply
 import { callGuestIds, createCalls } from './calls.mjs';
 import { setupPage } from './settings.mjs';
 
-const defaults = { enabled: false, callChannel:'', callGuest:'', ttsModel:'', ttsVoice:'', voiceMode:'stt', listeningModel:'', sttModel:'', dmDebounce:true, dmQuietMs:defaultQuietMs, channelMerge:true, token: '', owner: '', channels: [], pausedRoutes: [], inheritThreads: false, replyIntent: false, imageReasoning: 'auto', imageTimeout: 120, imageModel: '', imageMode: 'auto', imageLimitsMiB: {}, persona: 'whale', revision: '' };
+const defaults = { enabled: false, callChannel:'', callGuest:'', finishReplyOnJoin:false, ttsModel:'', ttsVoice:'', voiceMode:'stt', listeningModel:'', sttModel:'', dmDebounce:true, dmQuietMs:defaultQuietMs, channelMerge:true, token: '', owner: '', channels: [], pausedRoutes: [], inheritThreads: false, replyIntent: false, imageReasoning: 'auto', imageTimeout: 120, imageModel: '', imageMode: 'auto', imageLimitsMiB: {}, persona: 'whale', revision: '' };
 
 export function validate(config) {
   if (typeof config.enabled !== 'boolean' || typeof config.persona !== 'string' || !config.persona.trim() ||
@@ -47,7 +47,7 @@ export function validate(config) {
     throw Error('请选择有效的识图思考模式。');
   if (!Number.isInteger(config.dmQuietMs ?? defaultQuietMs) || (config.dmQuietMs ?? defaultQuietMs) < minQuietMs || (config.dmQuietMs ?? defaultQuietMs) > maxQuietMs)
     throw Error('私信等待时间须为 ' + minQuietMs + ' 至 ' + maxQuietMs + ' 之间的整数毫秒。');
-  for (const flag of ['inheritThreads','replyIntent','dmDebounce','channelMerge'])
+  for (const flag of ['inheritThreads','replyIntent','dmDebounce','channelMerge','finishReplyOnJoin'])
     if (config[flag] !== undefined && typeof config[flag] !== 'boolean') throw Error('频道设置无效。');
   if (config.enabled && (!config.token || !(config.owner || config.channels.length)))
     throw Error('连接前请填写 Bot Token，以及至少一个私信用户或频道 ID。');
@@ -204,20 +204,37 @@ export async function startPlugin(ctx, makeClient, downloadImage = fetch, callDr
           run.account = user.id;
         }
         setStatus('已连接');
-        if (current.channels.length && !run.commandId && !run.registering) {
+        if (!run.registering) {
           run.registering = true;
-          try { run.commandId = await registerCommand(client.rest, user.id, signal); }
-          catch (error) {
-            if (!signal.aborted) {
-              reportError('频道命令注册失败', error);
-              run.commandNotice = '请检查应用命令授权和 /whale 同名冲突，再点「重新连接」。';
+          try {
+            if (current.channels.length && !run.commandId) {
+              try {
+                run.commandId = await registerCommand(client.rest,user.id,signal);
+                run.commandNotice = '';
+              } catch (error) {
+                if (!signal.aborted) {
+                  reportError('频道命令注册失败',error);
+                  run.commandNotice = '请检查应用命令授权和 /whale 同名冲突，再点「重新连接」。';
+                }
+              }
+            }
+            if (!signal.aborted && !run.voiceCommandId) {
+              try {
+                // Recognize an existing command even after calls are disabled.
+                run.voiceCommandId = await registerCommand(client.rest,user.id,signal,voiceCommand,Boolean(calls));
+                run.voiceCommandNotice = '';
+              } catch (error) {
+                if (calls && !signal.aborted) {
+                  reportError('通话命令注册失败',error);
+                  run.voiceCommandNotice = '请检查应用命令授权和 /鲸鲸 同名冲突，再点「重新连接」。';
+                }
+              }
             }
           } finally { run.registering = false; }
-          if (run.commandId) run.commandNotice = '';
         }
       } else if (packet.t === 'INTERACTION_CREATE') {
         await handleCommand(packet.d, {
-          rest: client.rest, commandId: run.commandId, account: run.account, signal, serial,
+          rest: client.rest, commandId: run.commandId, voiceCommandId: run.voiceCommandId, calls, account: run.account, signal, serial,
           getConfig: () => config, channelManager: client.channels,
           savePaused: async pausedRoutes => {
             const next = { ...config, pausedRoutes };
@@ -383,7 +400,7 @@ export async function startPlugin(ctx, makeClient, downloadImage = fetch, callDr
   ctx.effect(() => scheduleReceiptCleanup(ctx));
   ctx.effect(() => stop);
   const connectionState = () => ({
-    status: [status, active?.commandNotice].filter(Boolean).join(' · '), lastError,
+    status: [status, active?.commandNotice, active?.voiceCommandNotice].filter(Boolean).join(' · '), lastError,
     online: status === '已连接', enabled: config.enabled,
     ...(active?.imageReport && {imageReport: {
       original:active.imageReport.original, described:active.imageReport.described, skipped:active.imageReport.skipped,

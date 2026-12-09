@@ -28,10 +28,30 @@ export function directlyAddressed(speech, names) {
     /^(?:你|您|请|帮我|帮忙|在吗|在不在|能不能|可以帮|觉得呢)/u.test(tail));
 }
 
+// Match a complete request for the floor. A pause word at the start of a
+// longer question (e.g. 等一下我们去哪吃饭) has a different meaning.
+const floorRequests = [
+  /^(?:先)?(?:等一下|等下|等一等|等等|稍等(?:一下)?|等会儿|停一停|停一下|停下|暂停(?:一下)?|打断一下)$/u,
+  /^(?:先)?(?:别|不要)(?:再|继续)?(?:说|讲|念|读)(?:下去)?了?$/u,
+  /^(?:先)?(?:让|听|等)我(?:先)?(?:把(?:这句|这句话|话))?(?:讲完|说完)$/u,
+  /^(?:先)?(?:听我(?:先)?(?:说|讲)(?:一下|一句)?|让我(?:先)?(?:说|讲)(?:一下|一句|两句|句话)?)$/u,
+  /^(?:我(?:想|要|能不能|可不可以|可以|能)?(?:先)?|(?:先)?让我(?:先)?)(?:插(?:一句(?:话)?|个(?:话|嘴))|补充(?:一下|一句|两句)|(?:说|讲)(?:两句|一句(?:话)?|句话))$/u,
+  /^我(?:有句话|有话)(?:想|要)说$/u,
+  /^我(?:刚才)?(?:还)?没(?:有)?(?:讲|说)完$/u,
+];
+
+function requestsFloor(tail) {
+  const words = tail.replace(/[\s,、。.!?:]/gu, '')
+    .replace(/^(?:不好意思|抱歉)?(?:麻烦(?:你|您)?|请)?(?:你|您)?(?:能不能|可不可以|能否|可以|能)?/u, '')
+    .replace(/(?:好不好|好[吗么]|行不行|行吗|可以吗|吧|啊|呀|吗|么)$/u, '');
+  if (floorRequests.some(pattern => pattern.test(words))) return true;
+  // ASR can omit the comma between a brief pause and the request that follows.
+  const rest = words.replace(/^(?:先)?(?:等一下|等等|稍等一下|停一下)/u, '');
+  return rest !== words && floorRequests.some(pattern => pattern.test(rest));
+}
+
 export function asksToStop(speech, names) {
-  return addressedTails(speech, names).some(tail =>
-    /^(?:请)?(?:等一下|等一等|等等|稍等一下|先停一下|停一下|暂停一下|先别说了|先停下|暂停|停下)(?:吧|好吗)?$/u.test(
-      tail.replace(/[\s,、。.!?:]/gu, '')));
+  return addressedTails(speech, names).some(requestsFloor);
 }
 
 export function isFollowUp(speech, invitation, sender, startedAt) {

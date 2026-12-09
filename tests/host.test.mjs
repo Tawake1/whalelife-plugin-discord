@@ -871,7 +871,9 @@ test('独立宿主进程：配置、网页续聊、频道/讨论串隔离、多�
   await say(friend,'我昨天跟鱼宝说等一下',false);
   assert.ok((await service().playbackStatus()).playing);
   // A friend with a queued remark can still stop the same playback.
-  await say(friend,'小小鱼等一下',false);
+  await say(friend,'小小鱼，等一下我们去哪吃饭？',false);
+  assert.ok((await service().playbackStatus()).playing);
+  await say(friend,'小小鱼，先让我说完好吗？',false);
   assert.deepEqual(await service().playbackStatus(),{playing:false,stopped:stopBaseline+1});
   await say(owner,'那后来呢？',false);
   // The original asker can interrupt their own reply as well.
@@ -932,7 +934,7 @@ test('独立宿主进程：配置、网页续聊、频道/讨论串隔离、多�
   await service().speak(friend);
   await until(async()=>(await service().playbackStatus()).playing);
   const beforeStop = calls.length;
-  directLine = '鱼宝，等一下！';
+  directLine = '鱼宝，我先说两句。';
   await service().speak(friend);
   await until(async()=>!(await service().playbackStatus()).playing);
   assert.equal(calls.length,beforeStop);

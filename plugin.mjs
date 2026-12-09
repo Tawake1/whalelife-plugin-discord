@@ -10,10 +10,11 @@ import { attachmentHint, describePictures, hostImageLimitMiB, imageAttachments, 
 import { expiredImage, scheduleReceiptCleanup } from './receipts.mjs';
 import { incomingTurns, defaultQuietMs, minQuietMs, maxQuietMs } from './incoming-turns.mjs';
 import { acceptsVoice, listeningConnection, synthesisConnection, synthesizeReply, speechConnection, readVoice, VoiceNotice } from './voice.mjs';
+import { callAliases } from './call-address.mjs';
 import { callGuestIds, createCalls } from './calls.mjs';
 import { setupPage } from './settings.mjs';
 
-const defaults = { enabled: false, callChannel:'', callGuest:'', finishReplyOnJoin:false, ttsModel:'', ttsVoice:'', voiceMode:'stt', listeningModel:'', sttModel:'', dmDebounce:true, dmQuietMs:defaultQuietMs, channelMerge:true, token: '', owner: '', channels: [], pausedRoutes: [], inheritThreads: false, replyIntent: false, imageReasoning: 'auto', imageTimeout: 120, imageModel: '', imageMode: 'auto', imageLimitsMiB: {}, persona: 'whale', revision: '' };
+const defaults = { enabled: false, callChannel:'', callGuest:'', callOnName:false, callAliases:'', finishReplyOnJoin:false, ttsModel:'', ttsVoice:'', voiceMode:'stt', listeningModel:'', sttModel:'', dmDebounce:true, dmQuietMs:defaultQuietMs, channelMerge:true, token: '', owner: '', channels: [], pausedRoutes: [], inheritThreads: false, replyIntent: false, imageReasoning: 'auto', imageTimeout: 120, imageModel: '', imageMode: 'auto', imageLimitsMiB: {}, persona: 'whale', revision: '' };
 
 export function validate(config) {
   if (typeof config.enabled !== 'boolean' || typeof config.persona !== 'string' || !config.persona.trim() ||
@@ -23,6 +24,7 @@ export function validate(config) {
   if (config.pausedRoutes !== undefined && (!Array.isArray(config.pausedRoutes) ||
       !config.pausedRoutes.every(key => typeof key === 'string' && /^[1-9]\d{16,19}:[1-9]\d{16,19}$/.test(key))))
     throw Error('频道暂停记录无效。');
+  callAliases(config.callAliases);
   callGuestIds(config.callGuest,config.owner);
   if (config.callChannel && (!snowflake(config.callChannel) || !config.owner || !config.ttsModel ||
       !(config.voiceMode === 'direct' ? config.listeningModel : config.sttModel)))
@@ -47,7 +49,7 @@ export function validate(config) {
     throw Error('请选择有效的识图思考模式。');
   if (!Number.isInteger(config.dmQuietMs ?? defaultQuietMs) || (config.dmQuietMs ?? defaultQuietMs) < minQuietMs || (config.dmQuietMs ?? defaultQuietMs) > maxQuietMs)
     throw Error('私信等待时间须为 ' + minQuietMs + ' 至 ' + maxQuietMs + ' 之间的整数毫秒。');
-  for (const flag of ['inheritThreads','replyIntent','dmDebounce','channelMerge','finishReplyOnJoin'])
+  for (const flag of ['inheritThreads','replyIntent','dmDebounce','channelMerge','finishReplyOnJoin','callOnName'])
     if (config[flag] !== undefined && typeof config[flag] !== 'boolean') throw Error('频道设置无效。');
   if (config.enabled && (!config.token || !(config.owner || config.channels.length)))
     throw Error('连接前请填写 Bot Token，以及至少一个私信用户或频道 ID。');
@@ -426,7 +428,10 @@ export async function startPlugin(ctx, makeClient, downloadImage = fetch, callDr
       else if (next.sttModel) speechConnection(ctx,next.sttModel);
       if (next.imageMode !== 'off' && next.imageModel && !ctx.models.list('chat').some(m => m.id === next.imageModel && m.callable))
         throw Error('请选择已启用、支持图像输入的对话模型。');
-      if (!ctx.personas.list().some(p => p.id === next.persona)) throw Error('请选择已存在的人格。');
+      const persona = ctx.personas.list().find(p => p.id === next.persona);
+      if (next.callOnName && !persona?.name?.trim() && !callAliases(next.callAliases).length)
+        throw Error('当前人格缺少名字，请先在「消息接收 → 群聊」填写通话昵称。');
+      if (!persona) throw Error('请选择已存在的人格。');
       // Timing changes take effect on new arrivals without cancelling an in-flight message.
       const policyKeys = ['dmQuietMs','dmDebounce','channelMerge'];
       const policyChanged = policyKeys.some(key => next[key] !== config[key]);

@@ -51,7 +51,7 @@ test('独立宿主进程：配置、网页续聊、频道/讨论串隔离、多�
   const folder = join(root, 'plugins/discord');
   await mkdir(folder, { recursive: true });
   await mkdir(join(root, 'config'));
-  for (const name of ['plugin.yaml', 'package.json', 'index.ts', 'plugin.mjs', 'incoming-turns.mjs', 'images.mjs', 'commands.mjs', 'vision.mjs', 'voice.mjs', 'calls.mjs', 'call-driver.mjs', 'call-media.mjs', 'receipts.mjs', 'transport.mjs', 'settings.mjs', 'settings-theme.mjs'])
+  for (const name of ['plugin.yaml', 'package.json', 'index.ts', 'plugin.mjs', 'incoming-turns.mjs', 'images.mjs', 'commands.mjs', 'vision.mjs', 'voice.mjs', 'call-address.mjs', 'calls.mjs', 'call-driver.mjs', 'call-media.mjs', 'receipts.mjs', 'transport.mjs', 'settings.mjs', 'settings-theme.mjs'])
     await copyFile(join(source, name), join(folder, name));
   await cp(join(source, 'node_modules'), join(folder, 'node_modules'), { recursive: true });
   const config = JSON.parse(await readFile(join(host, 'config.example.json'), 'utf8'));
@@ -59,7 +59,9 @@ test('独立宿主进程：配置、网页续聊、频道/讨论串隔离、多�
   const synthesisRequests = [];
   const mp3 = Buffer.from("SUQzBAAAAAAAIlRTU0UAAAAOAAADTGF2ZjYxLjcuMTAzAAAAAAAAAAAAAAD/8yjEAAAAA0gAAAAATEFNRTMuMTAwVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVUxBTUUzLjEwMFVVVVVVVVVVVVX/8yjEOwAAA0gAAAAAVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVX/8yjEdgAAA0gAAAAAVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVX/8yjEsQAAA0gAAAAAVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVX/8yjExAAAA0gAAAAAVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVU=","base64");
   let synthesisStatus = 200, invalidAudio = false;
+  let spokenLine, directLine;
   let directStatus = 200;
+  config.personas.whale.name = '小小鱼';
   let speechStatus = 200;
   // 100 ms of silence, encoded as an Ogg Opus voice message.
   const audio64 = "T2dnUwACAAAAAAAAAAAf5TAcAAAAAJ0PlNoBE09wdXNIZWFkAQE4AYC7AAAAAABPZ2dTAAAAAAAAAAAAAB/lMBwBAAAAK53P7gE9T3B1c1RhZ3MMAAAATGF2ZjYxLjcuMTAzAQAAAB0AAABlbmNvZGVyPUxhdmM2MS4xOS4xMDEgbGlib3B1c09nZ1MABPgTAAAAAAAAH+UwHAIAAADehCrVBgMDAwMDA/j//vj//vj//vj//vj//vj//g==";
@@ -77,13 +79,13 @@ test('独立宿主进程：配置、网页续聊、频道/讨论串隔离、多�
         auth:req.headers.authorization, format:form.get('response_format')});
       await delay(100);
       res.writeHead(speechStatus,{'Content-Type':'application/json'});
-      return res.end(JSON.stringify({text:Buffer.from(await form.get('file').arrayBuffer()).toString() === 'RIFFguestWAVE' ? '好友想去看海' : '我说的是月亮'}));
+      return res.end(JSON.stringify({text:spokenLine ?? (Buffer.from(await form.get('file').arrayBuffer()).toString() === 'RIFFguestWAVE' ? '好友想去看海' : '我说的是月亮')}));
     }
     const json = JSON.parse(Buffer.concat(chunks));
     if (json.model === 'Qwen/Qwen3-Omni-30B-A3B-Instruct') {
       directRequests.push({path:req.url, body:json});
       res.writeHead(directStatus,{'Content-Type':'application/json'});
-      return res.end(JSON.stringify({choices:[{finish_reason:'stop',message:{content:'她轻声说今天下雨了。'}}]}));
+      return res.end(JSON.stringify({choices:[{finish_reason:'stop',message:{content:directLine ?? '她轻声说今天下雨了。'}}]}));
     }
     observed.push(json);
     res.setHeader('Content-Type','application/json');
@@ -167,8 +169,9 @@ test('独立宿主进程：配置、网页续聊、频道/讨论串隔离、多�
         }, pairSpeak(){ onSpeaker?.('${owner}'); onSpeaker?.('${friend}'); }, visitor(id='${friend}',channelId=roomId) {
           const next = {id,channelId,guild};
           members.set(id,{nickname:'港口月亮',user:{id}});
+          const previous = states.get(id)?.channelId;
           states.set(next.id,next);
-          client.emit('voiceStateUpdate',{channelId:null,guild},next);
+          client.emit('voiceStateUpdate',{channelId:previous,guild},next);
         }, sent: () => sent, typing: () => typing, commandReplies: () => commandReplies });
       await startPlugin(ctx, () => {
         client = new EventEmitter(); client.user={id:'${bot}'};
@@ -196,7 +199,7 @@ test('独立宿主进程：配置、网页续聊、频道/讨论串隔离、多�
         joined.push(room.id);
         signal.addEventListener('abort',()=>{onSpeaker=null;joined.push('left');});
         return {ready:async()=>{},onSpeaker(fn){onSpeaker=fn;},capture:async id=>{if(id==='${owner}') await new Promise(resolve=>setTimeout(resolve,50)); return Buffer.from(id==='${friend}'?'RIFFguestWAVE':'RIFFtestWAVE');},
-          play:async audio=>{played.push(audio.toString('base64'));}};
+          isPlaying:()=>false,play:async audio=>{played.push(audio.toString('base64'));}};
       }}));
     }`);
   // Migrate a saved pre-mode configuration without changing the owner's image preference.
@@ -777,7 +780,8 @@ test('独立宿主进程：配置、网页续聊、频道/讨论串隔离、多�
   await service().visitor(channel,null);
   assert.match(await groupDial(),/组队通话已接通/);
   await service().visitor(friend,null);
-  await until(async()=>(await service().sent()).at(-1).body.content.includes('通话已结束'));
+  assert.match(await dial(),/正在连接或已接通/);
+  assert.match(await sendAndRead({...dm,id:fresh(549),content:'鲸鲸挂断'}),/已挂断/);
   assert.match(await groupDial(),/至少一位名单中的好友/);
   assert.match(await dial(),/已接通/);
 
@@ -793,10 +797,9 @@ test('独立宿主进程：配置、网页续聊、频道/讨论串隔离、多�
   await service().speak(owner);
   await until(async()=>(await service().played()).length===pairPlays+1);
   assert.match(calls.at(-1),/好友想去看海/);
-  for (const [index,guest] of guests.slice(1).entries()) {
+  for (const guest of guests.slice(1)) {
     await service().visitor(guest);
-    await until(async()=>(await service().sent()).at(-1).body.content.includes('通话已结束'));
-    assert.match(await groupDial(),new RegExp('共 '+(index+3)+' 人'));
+    assert.match(await groupDial(),/正在连接或已接通/);
   }
 
   const speakers = [owner,...guests];
@@ -822,5 +825,56 @@ test('独立宿主进程：配置、网页续聊、频道/讨论串隔离、多�
   await service().speak(owner);
   await until(async()=>(await service().played()).length===resumedPlays+1);
   for (const guest of guests) assert.ok(calls.at(-1).includes('"sender":"'+guest+'"'));
+
+  // The voice recognizer sees each utterance. Only a direct address starts a chat turn.
+  const wakeSettings = {...roomSettings,callGuest:friend,callOnName:'on',callAliases:'鱼宝'};
+  assert.equal((await request('/plugins/discord/save',{...wakeSettings,revision:await revision()})).status,303);
+  const wakePage = await (await request(settings)).text();
+  assert.match(wakePage,/name="callOnName"[^>]*checked/);
+  assert.match(wakePage,/name="callAliases"[^>]*>鱼宝</);
+  for (const guest of guests.slice(1)) await service().visitor(guest,null);
+  assert.match(await groupDial(),/共 2 人/);
+  async function say(sender, line, wake) {
+    spokenLine = line;
+    const before = calls.length, played = (await service().played()).length, count = speechRequests.length;
+    await service().speak(sender);
+    await until(()=>speechRequests.length === count+1);
+    if (wake) await until(async()=>(await service().played()).length === played+1);
+    else {
+      await delay(180);
+      assert.equal((await service().played()).length,played);
+    }
+    assert.equal(calls.length,before+Number(wake));
+  }
+  await say(friend,'鲸鲸，你好',false);
+  await say(friend,'昨天和小小鱼聊过火锅',false);
+  await say(owner,'鱼宝，你觉得呢？',true);
+  assert.match(calls.at(-1),/昨天和小小鱼聊过火锅/);
+  assert.ok(calls.at(-1).includes(friend));
+  await say(friend,'还未提起的暗号是苹果冻',false);
+  await service().visitor(friend,null);
+  await service().visitor(friend);
+  await say(owner,'小小鱼，你在吗？',true);
+  assert.doesNotMatch(calls.at(-1),/苹果冻/);
+  await service().visitor(friend,null);
+  await say(owner,'一对一不用叫名字',true);
+  await service().visitor(friend);
+  const beforeStt = speechRequests.length;
+  assert.equal((await request('/plugins/discord/save',{...wakeSettings,voiceMode:'direct',listeningModel:'omni',revision:await revision()})).status,303);
+  assert.match(await groupDial(),/共 2 人/);
+  directLine = '他们还在商量。\n【听感】鱼宝，你好。';
+  const beforeIncidental = calls.length, directCount = directRequests.length;
+  await service().speak(friend);
+  await until(()=>directRequests.length === directCount+1);
+  await delay(150);
+  assert.equal(calls.length,beforeIncidental);
+  directLine = '鱼宝，你想吃什么？\n【听感】语气轻快。';
+  const beforeVoice = (await service().played()).length, beforeDirect = directRequests.length;
+  await service().speak(friend);
+  await until(async()=>(await service().played()).length === beforeVoice+1);
+  assert.equal(directRequests.length,beforeDirect+1);
+  assert.match(calls.at(-1),/语气轻快/);
+  assert.match(directRequests.at(-1).body.messages[0].content,/原话/);
+  assert.equal(speechRequests.length,beforeStt);
 
 });

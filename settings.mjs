@@ -204,6 +204,10 @@ export function setupPage(ctx, api) {
     <small id="call-help">留空关闭通话。进入该频道后，在同一服务器的文字频道使用 /鲸鲸 加入，使用 /鲸鲸 离开 即可挂断。只有允许私信的用户可操作。语音模型在「消息接收」中设置。</small></div></div>
     <div class="field"><label for="callGuest">通话好友 ID（最多 4 位）</label><div><textarea id="callGuest" name="callGuest" rows="4" aria-describedby="guest-help">${escape(c.callGuest || '')}</textarea>
     <small id="guest-help">每行填一位好友的 Discord 用户 ID。告诉到场的好友语音会交给模型处理。你和 1 至 4 位好友到场后，/鲸鲸 加入 会按在场成员开启组队通话。五人满组时请给鲸鲸留第六个频道位置。留空仅可一对一通话。</small></div></div>
+    <label class="check"><input name="callOnName" type="checkbox" aria-describedby="wake-help" ${c.callOnName ? 'checked' : ''}>多人通话时，叫到她的名字才回应</label>
+    <p class="help" id="wake-help">默认使用所选聊天人格的名字。把名字放在句首，例如「鱼宝，你觉得呢？」。朋友互聊时仍会经过语音模型。一对一时照常回应。</p>
+    <div class="field"><label for="callAliases">也可以这样叫她</label><div><textarea id="callAliases" name="callAliases" rows="2" aria-describedby="alias-help">${escape(c.callAliases || '')}</textarea>
+    <small id="alias-help">可选，每行一个昵称。人格没有名字时，请至少填一个。</small></div></div>
     <label class="check"><input name="finishReplyOnJoin" type="checkbox" aria-describedby="playback-help" ${c.finishReplyOnJoin ? 'checked' : ''}>让新加入的好友听完当前回复</label>
     <p class="help" id="playback-help">默认在好友加入时停止当前播报。勾选后，新进房的好友也会听到上一段对话的回复结尾。好友离开时，鲸鲸会对留在房里的人说完。</p>
     </div></section>
@@ -245,6 +249,8 @@ export function setupPage(ctx, api) {
     try {
       const f = await fields(req);
       await api.save(f.revision, { enabled: f.enabled === 'on', persona: f.persona,
+        callOnName:f.callAliases === undefined ? Boolean(api.state().config.callOnName) : f.callOnName === 'on',
+        callAliases:(f.callAliases ?? api.state().config.callAliases ?? '').trim(),
         finishReplyOnJoin:f.callGuest === undefined ? Boolean(api.state().config.finishReplyOnJoin) : f.finishReplyOnJoin === 'on',
         callGuest:(f.callGuest ?? api.state().config.callGuest ?? '').trim(),
         callChannel:(f.callChannel ?? api.state().config.callChannel ?? '').trim(),

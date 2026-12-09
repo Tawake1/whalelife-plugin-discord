@@ -2,6 +2,7 @@
 import { randomUUID } from 'node:crypto';
 import { ChannelType, Events, PermissionFlagsBits } from 'discord.js';
 import { hearAudio, synthesizeReply, VoiceNotice } from './voice.mjs';
+import { callAliases, createCallContext, directlyAddressed } from './call-address.mjs';
 import { snowflake } from './transport.mjs';
 
 export function callGuestIds(value = '', owner) {
@@ -28,13 +29,18 @@ export function createCalls({ctx, client, config, signal, receive, notify, drive
   let active;
   const recent = new Set();
   const inform = text => { if (!signal.aborted) void notify(text).catch(()=>{}); };
+  const aliases = callAliases(config.callAliases);
+  function names() {
+    const name = ctx.personas.list().find(p => p.id === config.persona)?.name?.trim();
+    return name ? [name, ...aliases] : aliases;
+  }
   const allowedGuests = callGuestIds(config.callGuest,config.owner);
   function rosterFor(channel) {
     const states = channel.guild.voiceStates.cache;
     const guests = allowedGuests.filter(id => id !== client.user.id && states.get(id)?.channelId === channel.id).sort();
     const speakers = new Set([config.owner,...guests]);
     const base = 'call:'+channel.guild.id+':'+channel.id+':'+config.owner;
-    return {speakers,peer:guests.length ? base+':guest:'+guests.join(':') : base};
+    return {speakers,context:createCallContext(),peer:guests.length ? base+':guest:'+guests.join(':') : base};
   }
   function discardQueue(call) {
     for (const turn of call.queue.splice(0)) turn.controller.abort();
@@ -42,6 +48,7 @@ export function createCalls({ctx, client, config, signal, receive, notify, drive
   function end(call, reason) {
     if (!call || active !== call) return;
     active = undefined;
+    call.roster?.context.clear();
     call.controller.abort();
     discardQueue(call);
     if (reason) inform(reason);
@@ -62,6 +69,7 @@ export function createCalls({ctx, client, config, signal, receive, notify, drive
       return;
     }
     const joined = [...next.speakers].some(id => !call.roster.speakers.has(id));
+    call.roster.context.clear();
     call.roster = next;
     discardQueue(call);
     const turn = call.turn;
@@ -97,12 +105,24 @@ export function createCalls({ctx, client, config, signal, receive, notify, drive
         if (error) throw error;
         if (!audio) continue;
         const model = config.voiceMode === 'direct' ? config.listeningModel : config.sttModel;
+        const addressedOnly = config.callOnName && turn.roster.speakers.size > 1;
         const heard = await hearAudio(ctx,{mode:config.voiceMode,model,mime:'audio/wav',
-          signal:turn.signal,loadAudio:()=>audio});
+          signal:turn.signal,loadAudio:()=>audio, addressedOnly});
         turn.signal.throwIfAborted();
+        let text = '【语音通话】' + heard;
+        if (addressedOnly) {
+          const wakeNames = names();
+          if (!wakeNames.length) throw new VoiceNotice('当前聊天人格缺少名字，请在「消息接收 → 群聊」填写通话昵称。');
+          const speech = config.voiceMode === 'direct' ? heard.split('【听感】', 1)[0].trim() : heard;
+          if (!directlyAddressed(speech, wakeNames)) {
+            if (speech) turn.roster.context.remember(turn, speech);
+            continue;
+          }
+          text = turn.roster.context.take(heard);
+        }
         turn.messageId = randomUUID();
         const result = await receive({peer:turn.roster.peer,sender:turn.sender,messageId:turn.messageId,
-          ...(turn.nickname && {senderProfile:{nickname:turn.nickname}}),text:'【语音通话】'+heard},{signal:turn.signal});
+          ...(turn.nickname && {senderProfile:{nickname:turn.nickname}}),text},{signal:turn.signal});
         if (result.status !== 'sent') throw Error('通话回复未完成');
       } catch (error) {
         if (!turn.signal.aborted) inform(error instanceof VoiceNotice ? error.message : '这句通话未完成，请再说一次。');
@@ -125,7 +145,7 @@ export function createCalls({ctx, client, config, signal, receive, notify, drive
       try { return {audio:await call.driver.capture(id,signal)}; }
       catch (error) { return {error}; }
     })();
-    call.queue.push({sender:id,nickname,roster,controller,signal,capture});
+    call.queue.push({sender:id,nickname,at:Date.now(),roster,controller,signal,capture});
     void processTurns(call);
   }
 

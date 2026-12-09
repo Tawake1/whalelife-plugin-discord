@@ -75,12 +75,14 @@ function transcriptionForm(connection, audio, mime) {
   return form;
 }
 
-function listeningBody(connection, audio, mime) {
+function listeningBody(connection, audio, mime, addressedOnly) {
   return JSON.stringify({
     ...connection.parameters,
     model:connection.model, stream:false,
     messages:[
-      {role:'system',content:'你是聊天助手的听觉输入。用简短中文保留发言人的原话及明确可听见的语气、停顿或环境声。听不清时说明不确定。不要代替聊天助手回答，不要猜测身份或未说出的意图。'},
+      {role:'system',content:addressedOnly
+        ? '首行只写说话人的原话，保留称呼和停顿的标点。不要加说话人或引号。听到明确的语气、环境音时，可另起一行以【听感】开头简述。没有人声就只写【听感】。不要代替助手回答。'
+        : '你是聊天助手的听觉输入。用简短中文保留发言人的原话及明确可听见的语气、停顿或环境声。听不清时说明不确定。不要代替聊天助手回答，不要猜测身份或未说出的意图。'},
       {role:'user',content:[{type:'audio_url',audio_url:{url:'data:'+mime+';base64,'+audio.toString('base64')}}]}
     ]
   });
@@ -147,7 +149,7 @@ export async function readVoice(ctx, {mode = 'stt', model, account, channel, mes
   return receipt;
 }
 
-export async function hearAudio(ctx, {mode, model, signal, mime, loadAudio}) {
+export async function hearAudio(ctx, {mode, model, signal, mime, loadAudio, addressedOnly = false}) {
   const direct = mode === 'direct';
   if (!direct && !model) throw new VoiceNotice('私信语音转写已关闭。请在 Discord 设置的「消息接收」里选择语音识别模型。');
   let stage = '读取语音模型配置';
@@ -160,7 +162,7 @@ export async function hearAudio(ctx, {mode, model, signal, mime, loadAudio}) {
     stage = direct ? '原声直听' : '语音转写';
     if (connection.proxy_url) dispatcher = new ProxyAgent(connection.proxy_url);
     const response = await fetch(endpoint, {
-      method:'POST', body:direct ? listeningBody(connection, audio, mime) : transcriptionForm(connection, audio, mime), redirect:'error', dispatcher,
+      method:'POST', body:direct ? listeningBody(connection, audio, mime, addressedOnly) : transcriptionForm(connection, audio, mime), redirect:'error', dispatcher,
       signal:AbortSignal.any([signal, AbortSignal.timeout((connection.timeout_seconds || 120)*1000)]),
       headers:{...(direct && {'Content-Type':'application/json'}), ...(connection.api_key && {Authorization:'Bearer '+connection.api_key})}
     });

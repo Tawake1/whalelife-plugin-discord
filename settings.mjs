@@ -3,6 +3,7 @@
  */
 import { defaultImageLimitMiB, hostImageLimitMiB, imageLimitFor, maxImageLimitMiB } from './images.mjs';
 
+import { bubbleDefaults, replyBubbles, validateBubbles } from './bubbles.mjs';
 import { appearanceScript, scriptHash, themeStyles } from './settings-theme.mjs';
 
 const base = '/plugins/discord';
@@ -103,7 +104,7 @@ code { font-family:"IBM Plex Mono",ui-monospace,monospace; overflow-wrap:anywher
 ${themeStyles}
 .summary .reconnect { font-size:.85rem; min-height:2rem; margin-top:.3rem; padding:.2rem .55rem }
 .summary .diagnostic { font-weight:400; line-height:1.35; margin-top:.3rem }
-.quiet-preview[hidden],#image-report[hidden],#report-empty[hidden] {display:none}
+#bubble-pattern-field[hidden],.quiet-preview[hidden],#image-report[hidden],#report-empty[hidden] {display:none}
 .image-report {border-bottom:1px solid var(--line);padding-bottom:1rem;margin-bottom:1rem}
 #report-skipped {white-space:pre-line}
 #image-report>div {display:grid;grid-template-columns:minmax(6rem,auto) 1fr;gap:.8rem;margin-top:.3rem}
@@ -126,6 +127,25 @@ const back = '<p><a href="' + base + '/settings">返回 Discord 设置</a></p>';
 function json(res, payload, status = 200) {
   res.writeHead(status, {'Content-Type':'application/json; charset=utf-8', 'Cache-Control':'no-store'});
   res.end(JSON.stringify(payload));
+}
+
+function bubbleFields(f) {
+  return validateBubbles({scope:f.bubbleScope,rule:f.bubbleRule,pattern:f.bubblePattern ?? '',
+    limit:Number(f.bubbleLimit),minMs:Number(f.bubbleMinMs),maxMs:Number(f.bubbleMaxMs)});
+}
+
+function bubbleSettings(c = bubbleDefaults) {
+  const choices = (values, current) => values.map(([value,label]) =>
+    '<option value="'+value+'"'+(value === current ? ' selected' : '')+'>'+label+'</option>').join('');
+  return `<div class="card"><h3>文字回复分段</h3>
+    <div class="field"><label for="bubbleScope">在哪些地方分段</label><select id="bubbleScope" name="bubbleScope">${choices([['off','关闭'],['dm','仅私聊'],['guild','仅群聊'],['all','私聊和群聊']],c.scope)}</select></div>
+    <div class="field"><label for="bubbleRule">分段规则</label><select id="bubbleRule" name="bubbleRule">${choices([['sentence','按句末标点和换行'],['line','仅按换行'],['custom','自定义正则']],c.rule)}</select></div>
+    <div class="field" id="bubble-pattern-field"><label for="bubblePattern">自定义正则</label><div><input id="bubblePattern" name="bubblePattern" maxlength="500" spellcheck="false" value="${escape(c.pattern)}"><small>每个完整匹配单独发送，匹配之间的文字也会保留。填写 JavaScript 正则正文，无需两端的斜杠。</small></div></div>
+    <div class="field"><label for="bubbleLimit">短回复上限（字）</label><div><input id="bubbleLimit" name="bubbleLimit" type="number" min="1" max="2000" required value="${escape(c.limit)}"><small>超过此长度时按普通长文发送。含代码、链接等格式的回复也按长文处理。</small></div></div>
+    <div class="field"><label for="bubbleMinMs">最短段间等待（毫秒）</label><input id="bubbleMinMs" name="bubbleMinMs" type="number" min="0" max="5000" required value="${escape(c.minMs)}"></div>
+    <div class="field"><label for="bubbleMaxMs">最长段间等待（毫秒）</label><input id="bubbleMaxMs" name="bubbleMaxMs" type="number" min="0" max="5000" required value="${escape(c.maxMs)}"></div>
+    <details><summary>预览分段效果</summary><label for="bubble-sample">示例回复</label><textarea id="bubble-sample" maxlength="2000">好呀！你想吃什么？我陪你去。</textarea>
+    <button type="button" id="preview-bubbles">预览</button><small id="bubble-notice" role="status"></small><ol id="bubble-preview-list" style="white-space:pre-wrap"></ol></details></div>`;
 }
 
 export function setupPage(ctx, api) {
@@ -165,7 +185,7 @@ export function setupPage(ctx, api) {
     <div class="field"><label for="token">Bot Token</label><div><input id="token" type="password" name="token" maxlength="512" autocomplete="new-password" aria-describedby="token-help">
     <small id="token-help">${c.token ? '已保存 Token。留空可继续使用，填写新值会替换。' : '从 Discord Developer Portal 的 Bot 页面复制 Token。'}</small></div></div>
     <div class="field"><label for="persona">聊天人格</label><select id="persona" name="persona">${options}</select></div></div></section>
-    <section id="access">${heading('access')}<div class="card">
+    <section id="access">${heading('access')}${bubbleSettings(c.bubbles)}<div class="card">
     <h3>共用语音设置</h3><p class="help">以下设置用于私聊语音留言和服务器语音通话。</p>
     <div class="field"><label for="voiceMode">语音输入方式</label><select id="voiceMode" name="voiceMode">
     <option value="stt" ${c.voiceMode === 'direct' ? '' : 'selected'}>语音转写（默认）</option>
@@ -245,10 +265,19 @@ export function setupPage(ctx, api) {
       if (req.headers.accept === 'application/json') return json(res, {error:error.message}, 409);
       page(res, '<h1>重新连接失败</h1><p>' + escape(error.message) + '</p>' + back, 409); }
   });
+  ctx.web.api(base + '/bubble-preview', async (req,res) => {
+    try {
+      const f = await fields(req);
+      const options = bubbleFields(f);
+      if (!f.sample?.trim() || [...f.sample].length > 2000) throw Error('请输入 1 至 2000 个字的示例。');
+      json(res,{parts:replyBubbles(f.sample,options.scope === 'guild' ? 'guild' : 'dm',options)});
+    } catch (error) { json(res,{error:error.message},400); }
+  });
   ctx.web.api(base + '/save', async (req, res) => {
     try {
       const f = await fields(req);
       await api.save(f.revision, { enabled: f.enabled === 'on', persona: f.persona,
+        bubbles:f.bubbleScope === undefined ? (api.state().config.bubbles ?? bubbleDefaults) : bubbleFields(f),
         callOnName:f.callAliases === undefined ? Boolean(api.state().config.callOnName) : f.callOnName === 'on',
         callAliases:(f.callAliases ?? api.state().config.callAliases ?? '').trim(),
         finishReplyOnJoin:f.callGuest === undefined ? Boolean(api.state().config.finishReplyOnJoin) : f.finishReplyOnJoin === 'on',

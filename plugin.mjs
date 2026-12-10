@@ -12,9 +12,10 @@ import { incomingTurns, defaultQuietMs, minQuietMs, maxQuietMs } from './incomin
 import { acceptsVoice, listeningConnection, synthesisConnection, synthesizeReply, speechConnection, readVoice, VoiceNotice } from './voice.mjs';
 import { callAliases } from './call-address.mjs';
 import { callGuestIds, createCalls } from './calls.mjs';
+import { bubbleDefaults, validateBubbles } from './bubbles.mjs';
 import { setupPage } from './settings.mjs';
 
-const defaults = { enabled: false, callChannel:'', callGuest:'', callOnName:false, callAliases:'', finishReplyOnJoin:false, ttsModel:'', ttsVoice:'', voiceMode:'stt', listeningModel:'', sttModel:'', dmDebounce:true, dmQuietMs:defaultQuietMs, channelMerge:true, token: '', owner: '', channels: [], pausedRoutes: [], inheritThreads: false, replyIntent: false, imageReasoning: 'auto', imageTimeout: 120, imageModel: '', imageMode: 'auto', imageLimitsMiB: {}, persona: 'whale', revision: '' };
+const defaults = { bubbles:bubbleDefaults, enabled: false, callChannel:'', callGuest:'', callOnName:false, callAliases:'', finishReplyOnJoin:false, ttsModel:'', ttsVoice:'', voiceMode:'stt', listeningModel:'', sttModel:'', dmDebounce:true, dmQuietMs:defaultQuietMs, channelMerge:true, token: '', owner: '', channels: [], pausedRoutes: [], inheritThreads: false, replyIntent: false, imageReasoning: 'auto', imageTimeout: 120, imageModel: '', imageMode: 'auto', imageLimitsMiB: {}, persona: 'whale', revision: '' };
 
 export function validate(config) {
   if (typeof config.enabled !== 'boolean' || typeof config.persona !== 'string' || !config.persona.trim() ||
@@ -24,6 +25,7 @@ export function validate(config) {
   if (config.pausedRoutes !== undefined && (!Array.isArray(config.pausedRoutes) ||
       !config.pausedRoutes.every(key => typeof key === 'string' && /^[1-9]\d{16,19}:[1-9]\d{16,19}$/.test(key))))
     throw Error('频道暂停记录无效。');
+  validateBubbles(config.bubbles);
   callAliases(config.callAliases);
   callGuestIds(config.callGuest,config.owner);
   if (config.callChannel && (!snowflake(config.callChannel) || !config.owner || !config.ttsModel ||
@@ -200,7 +202,8 @@ export async function startPlugin(ctx, makeClient, downloadImage = fetch, callDr
                   ctx.logger.warn('Discord 语音回复改发文字', {reason});
                 }
               };
-              return deliver(client.rest, message, current, user.id, deliverySignal, client.channels, useSpeech ? makeAudio : undefined);
+              return deliver(client.rest, message, current, user.id, deliverySignal, client.channels, useSpeech ? makeAudio : undefined,
+                {options:config.bubbles,store:ctx.config});
             }
           });
           run.account = user.id;
@@ -433,7 +436,7 @@ export async function startPlugin(ctx, makeClient, downloadImage = fetch, callDr
         throw Error('当前人格缺少名字，请先在「消息接收 → 群聊」填写通话昵称。');
       if (!persona) throw Error('请选择已存在的人格。');
       // Timing changes take effect on new arrivals without cancelling an in-flight message.
-      const policyKeys = ['dmQuietMs','dmDebounce','channelMerge'];
+      const policyKeys = ['dmQuietMs','dmDebounce','channelMerge','bubbles'];
       const policyChanged = policyKeys.some(key => next[key] !== config[key]);
       const reconnect = !policyChanged || Object.keys(next).some(key => key !== 'revision' && !policyKeys.includes(key)
         && !isDeepStrictEqual(next[key], config[key]));

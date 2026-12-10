@@ -61,7 +61,7 @@ test('真实 SDK 在本机 Gateway 登录、REST 投递并恢复断线会话', {
   });
   const config = { token:'local-only-mock', enabled:true, persona:'whale', owner, channels:[] };
   let received;
-  const ctx = { signal:controller.signal, config:{read: async () => config}, effect(fn) { dispose = fn(); },
+  const ctx = { signal:controller.signal, config:{read: async file => file ? {} : config}, effect(fn) { dispose = fn(); },
     web:{page(){},api(){}}, logger:{warn(){}}, channels:{register(adapter) {
       return {dispose(){}, async receive(input) {
         received = input;

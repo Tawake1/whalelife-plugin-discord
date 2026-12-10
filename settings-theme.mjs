@@ -188,7 +188,38 @@ function previewQuietTime() {
   button.closest('.quiet-preview').hidden = false;
 }
 
-export const appearanceScript = 'document.addEventListener("DOMContentLoaded",' + setupNavigation.toString() + ');document.addEventListener("DOMContentLoaded",' + watchConnection.toString() + ');document.addEventListener("DOMContentLoaded",' + previewQuietTime.toString() + ');';
+function previewBubbles() {
+  const button = document.getElementById('preview-bubbles');
+  if (!button) return;
+  const fields = button.form.elements;
+  const rule = fields.bubbleRule;
+  const toggle = () => { document.getElementById('bubble-pattern-field').hidden = rule.value !== 'custom'; };
+  rule.addEventListener('change',toggle);
+  toggle();
+  button.addEventListener('click', async () => {
+    const status = document.getElementById('bubble-notice');
+    const list = document.getElementById('bubble-preview-list');
+    list.replaceChildren();
+    button.disabled = true;
+    try {
+      const body = new URLSearchParams({sample:document.getElementById('bubble-sample').value});
+      for (const key of ['bubbleScope','bubbleRule','bubblePattern','bubbleLimit','bubbleMinMs','bubbleMaxMs'])
+        body.set(key,fields[key].value);
+      const res = await fetch('/plugins/discord/bubble-preview',{method:'POST',body});
+      const result = await res.json();
+      if (!res.ok) throw Error(result.error);
+      for (const text of result.parts) {
+        const row = document.createElement('li');
+        row.textContent = text;
+        list.append(row);
+      }
+      status.textContent = '共 '+result.parts.length+' 条。';
+    } catch (error) { status.textContent = error.message || '预览失败，请重试。'; }
+    finally { button.disabled = false; }
+  });
+}
+
+export const appearanceScript = 'document.addEventListener("DOMContentLoaded",' + setupNavigation.toString() + ');document.addEventListener("DOMContentLoaded",' + watchConnection.toString() + ');document.addEventListener("DOMContentLoaded",' + previewQuietTime.toString() + ');document.addEventListener("DOMContentLoaded",' + previewBubbles.toString() + ');';
 export const scriptHash = createHash('sha256').update(appearanceScript).digest('base64');
 
 export const themeStyles = `

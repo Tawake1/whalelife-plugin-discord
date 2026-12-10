@@ -51,7 +51,7 @@ test('独立宿主进程：配置、网页续聊、频道/讨论串隔离、多�
   const folder = join(root, 'plugins/discord');
   await mkdir(folder, { recursive: true });
   await mkdir(join(root, 'config'));
-  for (const name of ['plugin.yaml', 'package.json', 'index.ts', 'plugin.mjs', 'incoming-turns.mjs', 'images.mjs', 'commands.mjs', 'vision.mjs', 'voice.mjs', 'call-address.mjs', 'calls.mjs', 'call-driver.mjs', 'call-media.mjs', 'receipts.mjs', 'transport.mjs', 'settings.mjs', 'settings-theme.mjs'])
+  for (const name of ['plugin.yaml', 'package.json', 'index.ts', 'plugin.mjs', 'bubbles.mjs', 'incoming-turns.mjs', 'images.mjs', 'commands.mjs', 'vision.mjs', 'voice.mjs', 'call-address.mjs', 'calls.mjs', 'call-driver.mjs', 'call-media.mjs', 'receipts.mjs', 'transport.mjs', 'settings.mjs', 'settings-theme.mjs'])
     await copyFile(join(source, name), join(folder, name));
   await cp(join(source, 'node_modules'), join(folder, 'node_modules'), { recursive: true });
   const config = JSON.parse(await readFile(join(host, 'config.example.json'), 'utf8'));
@@ -109,7 +109,7 @@ test('独立宿主进程：配置、网页续聊、频道/讨论串隔离、多�
     model_bindings: { chat: 'chat' }
   });
   await writeFile(join(root, 'config/config.json'), JSON.stringify(config));
-  let app, cookie, url;
+  let app, cookie, url, chatReply = '模拟回复';
   const calls = [], visionRequests = [], nativeCalls = [];
   const modelHttp = await import(pathToFileURL(join(host, 'core/model-http.ts')));
   let nativeError, blockNextChat, truncateCaption = false;
@@ -133,7 +133,7 @@ test('独立宿主进程：配置、网页续聊、频道/讨论串隔离、多�
         blockNextChat = undefined;
         await gate;
       }
-      return { text: '模拟回复', toolCalls: [], usage: { prompt_tokens: 15, completion_tokens: 4 } };
+      return { text: chatReply, toolCalls: [], usage: { prompt_tokens: 15, completion_tokens: 4 } };
     };
     url = 'http://127.0.0.1:' + app.web.server.address().port;
     cookie = (await fetch(url + '/api/login', { method:'POST', body:'{}' })).headers.get('set-cookie').split(';')[0];
@@ -940,5 +940,20 @@ test('独立宿主进程：配置、网页续聊、频道/讨论串隔离、多�
   assert.equal(calls.length,beforeStop);
   assert.equal(directRequests.length,beforeDirect+3);
   assert.equal(speechRequests.length,beforeStt);
+
+  const bubbleForm = {bubbleScope:'dm',bubbleRule:'sentence',bubbleLimit:'150',bubblePattern:'',bubbleMinMs:'0',bubbleMaxMs:'0'};
+  chatReply = '好呀！你想吃什么？我陪你去。';
+  const bubblePreview = await request('/plugins/discord/bubble-preview',{...bubbleForm,sample:chatReply});
+  assert.deepEqual((await bubblePreview.json()).parts,['好呀！','你想吃什么？','我陪你去。']);
+  assert.equal((await request('/plugins/discord/save',{...policy,...bubbleForm,revision:await revision()})).status,303);
+  const messageCount = (await service().sent()).length, beforeBubbles = calls.length;
+  const bubbleId = fresh(700);
+  await send({...dm,id:bubbleId,content:'一起去吃点东西吗？'});
+  await until(async()=>(await service().sent()).length === messageCount+3);
+  const bubbles = (await service().sent()).slice(messageCount);
+  assert.deepEqual(bubbles.map(row=>row.body.content),['好呀！','你想吃什么？','我陪你去。']);
+  assert.equal(bubbles[0].body.message_reference.message_id,bubbleId);
+  assert.ok(bubbles.slice(1).every(row=>!row.body.message_reference));
+  assert.equal(calls.length,beforeBubbles+1);
 
 });

@@ -29,7 +29,7 @@ export async function pruneReceipts(data, signal, now = Date.now()) {
     }
   }
   if (!await directoryExists(data)) return;
-  for (const name of ['image-receipts','voice-receipts']) {
+  for (const name of ['image-receipts','voice-receipts','bubble-receipts']) {
     const root = join(data,name);
     if (await directoryExists(root)) await visit(root,0);
   }

@@ -2,6 +2,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only. See LICENSE-ADDITIONAL.
  */
 import { setTimeout as delay } from 'node:timers/promises';
+import { replyBubbles } from './bubbles.mjs';
 import { createHash } from 'node:crypto';
 
 export const snowflake = value => typeof value === 'string' && /^[1-9]\d{16,19}$/.test(value);
@@ -105,7 +106,7 @@ export function startImageTyping(rest, channel, parentSignal) {
   return () => controller.abort();
 }
 
-export async function deliver(rest, message, config, account, signal, channels, makeAudio) {
+export async function deliver(rest, message, config, account, signal, channels, makeAudio, bubbles) {
   signal.throwIfAborted();
   if (account !== message.account) throw Error('Bot 账号已变更');
   const [kind, first, second, extra] = message.peer.split(':');
@@ -119,7 +120,31 @@ export async function deliver(rest, message, config, account, signal, channels, 
              extra === undefined && await allowedChannel(config, first, second, channels)) {
     channelId = second;
   } else throw Error('目的地不在当前允许范围内');
-  const parts = splitText(message.text);
+  let parts = splitText(message.text);
+  let receipt, receiptPath;
+  // Persist only offsets, progress and a fingerprint, never a second copy of the conversation.
+  if (bubbles && snowflake(message.replyTo)) {
+    receiptPath = 'bubble-receipts/'+account+'/'+channelId+'/'+message.replyTo+'.json';
+    const saved = await bubbles.store.read(receiptPath);
+    const fingerprint = createHash('sha256').update(JSON.stringify([message.deliveryId,message.text])).digest('hex');
+    if (Object.keys(saved).length) {
+      if (saved.fingerprint !== fingerprint || saved.pending) throw Error('上次分段投递的内容或状态未确认，请核对实际消息。');
+      receipt = saved;
+      parts = saved.spans.map(([start,end]) => message.text.slice(start,end));
+    } else if (!makeAudio) {
+      const natural = replyBubbles(message.text,kind,bubbles.options);
+      if (natural.length > 1) {
+        parts = natural.flatMap(splitText);
+        let cursor = 0;
+        const spans = parts.map(part => {
+          const start = message.text.indexOf(part,cursor);
+          cursor = start + part.length;
+          return [start,cursor];
+        });
+        receipt = {fingerprint,spans,confirmed:0,pending:false,minMs:bubbles.options.minMs,maxMs:bubbles.options.maxMs};
+      }
+    }
+  }
   if (!parts.length) throw Error('没有可发送的文字');
   const path = '/channels/' + channelId + '/messages';
   function envelope(index) {
@@ -133,7 +158,7 @@ export async function deliver(rest, message, config, account, signal, channels, 
     const result = await rest.post(path, {...options, signal});
     if (!snowflake(result?.id) || result.channel_id !== channelId) throw Error('Discord 投递未确认');
   }
-  if (kind === 'dm' && makeAudio) {
+  if (!receipt && kind === 'dm' && makeAudio) {
     const file = await makeAudio();
     if (file) {
       try {
@@ -146,11 +171,22 @@ export async function deliver(rest, message, config, account, signal, channels, 
       }
     }
   }
-  for (const [index, content] of parts.entries()) {
-    try { await post({body:{...envelope(index), content}}); }
-    catch {
+  for (let index = receipt?.confirmed ?? 0; index < parts.length; index++) {
+    if (receipt) {
+      if (index) await delay(receipt.minMs + Math.random() * (receipt.maxMs - receipt.minMs),undefined,{signal});
+      signal.throwIfAborted();
+      await bubbles.store.save(receiptPath,{...receipt,pending:true});
+    }
+    try { await post({body:{...envelope(index), content:parts[index]}}); }
+    catch (error) {
+      if (receipt && [400,401,403,404,413,415,429].includes(error?.status))
+        await bubbles.store.save(receiptPath,receipt);
       signal.throwIfAborted();
       throw Error('Discord 未确认第 ' + (index + 1) + '/' + parts.length + ' 段，已确认 ' + index + ' 段；请核对实际消息');
+    }
+    if (receipt) {
+      receipt.confirmed = index + 1;
+      await bubbles.store.save(receiptPath,receipt);
     }
   }
 }

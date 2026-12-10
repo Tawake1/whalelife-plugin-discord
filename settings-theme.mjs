@@ -33,7 +33,6 @@ function setupNavigation() {
       if (link.hash.slice(1) === current) link.setAttribute('aria-current', 'location');
       else link.removeAttribute('aria-current');
     }
-    settings.querySelector('.connection-actions').classList.toggle('inactive', ['image-limits','binding'].includes(current));
     if (!keepMenu) closeMenu();
   }
   const showCurrentSection = () => showSection(location.hash.slice(1));
@@ -62,6 +61,77 @@ function setupNavigation() {
   showCurrentSection();
   document.documentElement.classList.add('interactive');
 }
+function watchSettingsEdits() {
+  const form = document.getElementById('discord-settings-form');
+  if (!form) return;
+  const bar = document.getElementById('save-bar');
+  const button = bar.querySelector('button');
+  const status = document.getElementById('save-status');
+  const fields = [...form.elements].filter(el => el.name && el.type !== 'hidden' &&
+    el.matches('input, select, textarea'));
+  let sending = false;
+  let timer;
+
+  function changed(el) {
+    if (el.type === 'checkbox') return el.checked !== el.defaultChecked;
+    if (el.tagName === 'SELECT') {
+      const original = [...el.options].findIndex(option => option.defaultSelected);
+      return el.options.length > 0 && el.selectedIndex !== Math.max(original,0);
+    }
+    return el.value !== el.defaultValue || Boolean(el.validity.badInput);
+  }
+  function render(note = '') {
+    const dirty = fields.some(changed);
+    bar.hidden = !dirty && !note;
+    button.hidden = !dirty;
+    button.disabled = sending || !dirty;
+    status.textContent = note || (dirty ? '有未保存的更改' : '');
+  }
+  function update(event) {
+    if (!sending && fields.includes(event.target)) {
+      clearTimeout(timer);
+      render();
+    }
+  }
+  form.addEventListener('input',update);
+  form.addEventListener('change',update);
+  form.addEventListener('submit',async event => {
+    event.preventDefault();
+    if (sending || !fields.some(changed)) return;
+    sending = true;
+    clearTimeout(timer);
+    const body = new URLSearchParams(new FormData(form));
+    form.inert = true;
+    render('正在保存…');
+    try {
+      const response = await fetch(form.action,{method:'POST',headers:{Accept:'application/json'},body});
+      const result = await response.json();
+      if (!response.ok) throw Error(result.error || '保存失败，请重试。');
+      const next = new URL(result.location,location.href);
+      next.hash = location.hash || next.hash;
+      location.replace(next);
+    } catch (error) {
+      sending = false;
+      form.inert = false;
+      render(error.message || '未能确认保存结果。');
+    }
+  });
+  const url = new URL(location.href);
+  if (url.searchParams.get('saved') === '1') {
+    url.searchParams.delete('saved');
+    history.replaceState(history.state,'',url);
+    render('已保存');
+    timer = setTimeout(() => render(),2200);
+  } else render();
+  window.addEventListener('pageshow',event => {
+    if (event.persisted) {
+      sending = false;
+      form.inert = false;
+      render();
+    }
+  });
+}
+
 function watchConnection() {
   const form = document.getElementById('reconnect-form');
   if (!form) return;
@@ -219,14 +289,17 @@ function previewBubbles() {
   });
 }
 
-export const appearanceScript = 'document.addEventListener("DOMContentLoaded",' + setupNavigation.toString() + ');document.addEventListener("DOMContentLoaded",' + watchConnection.toString() + ');document.addEventListener("DOMContentLoaded",' + previewQuietTime.toString() + ');document.addEventListener("DOMContentLoaded",' + previewBubbles.toString() + ');';
+export const appearanceScript = 'document.addEventListener("DOMContentLoaded",' + setupNavigation.toString() + ');document.addEventListener("DOMContentLoaded",' + watchConnection.toString() + ');document.addEventListener("DOMContentLoaded",' + previewQuietTime.toString() + ');document.addEventListener("DOMContentLoaded",' + previewBubbles.toString() + ');document.addEventListener("DOMContentLoaded",' + watchSettingsEdits.toString() + ');';
 export const scriptHash = createHash('sha256').update(appearanceScript).digest('base64');
 
 export const themeStyles = `
 .topbar { display:flex; align-items:center; justify-content:space-between; gap:.7rem; padding:.55rem 0 }
 .crumb { font-size:.85rem; color:var(--muted) }
 .menu { display:none }
-.connection-actions { margin:0 0 2rem }
+.save-bar { margin-inline-start:auto; display:flex; align-items:center; gap:.65rem; min-width:0 }
+.save-bar[hidden],.save-bar button[hidden] { display:none }
+.save-bar button { flex:none; min-height:2.2rem; padding:.3rem .75rem }
+#save-status { font-size:.9rem; overflow-wrap:anywhere }
 .unit input { flex:1 }
 .unit span { white-space:nowrap }
 :root {
@@ -256,7 +329,7 @@ export const themeStyles = `
   .card+.card { margin-top:.85rem }
   .nav-icon { display:inline-block; width:1.15rem; height:1.15rem; flex:none; vertical-align:-.15em }
   .topbar,header,.panels { grid-column:2; width:100%; padding-inline:clamp(1.4rem,5vw,4rem) }
-  .topbar { grid-row:1; min-height:3.9rem; border-bottom:1px solid var(--line) }
+  .topbar { position:sticky; top:0; z-index:3; background:var(--paper); grid-row:1; min-height:3.9rem; border-bottom:1px solid var(--line) }
   header,.panels { max-width:65rem; margin-inline:auto }
   header { grid-row:2; border:0 }
   .hero { padding:1.7rem 0 1rem }
@@ -279,7 +352,7 @@ export const themeStyles = `
   button:hover:enabled { background:#515361; color:white }
   button.primary { color:white; background:#5653cf }
   button.primary:hover:enabled { background:#4745b5 }
-  .connection-actions { margin:1rem 0 .35rem }
+  section, input, select, textarea { scroll-margin-top:4.5rem }
   .limit { padding:.8rem 1rem; margin:.5rem 0 }
   .detail { margin:clamp(1rem,5vw,4rem) auto; border:1px solid var(--line); background:var(--panel); padding:1.5rem; border-radius:.7rem }
   @media(max-width:48rem) {
@@ -291,6 +364,7 @@ export const themeStyles = `
     .brand,.nav-title { display:none }
     .topbar .menu { font-size:.88rem; padding:.2rem .5rem; min-height:2.1rem }
     .crumb { margin-right:auto }
+    .topbar:has(.save-bar:not([hidden])) .crumb { display:none }
   }
   @media(max-width:35rem) {
     .summary>div,.summary>div:first-child { grid-column:auto; border-bottom:0; padding:.1rem .5rem }

@@ -166,7 +166,9 @@ export function setupPage(ctx, api) {
       <div class="unit"><input id="limit-${i}" aria-describedby="limit-unit-${i}" type="number" name="limitMiB" min="0.1" max="${maxImageLimitMiB}" step="0.1" required value="${imageLimitFor(c.imageLimitsMiB, m.id)}"><span id="limit-unit-${i}">MiB</span></div>
       <button aria-label="保存 ${escape(m.name)} 的单图上限">保存上限</button></form>`).join('');
     page(res, `<div class="topbar"><button class="menu" type="button" aria-expanded="false" aria-controls="settings-nav">导航</button>
-    <span class="crumb">插件管理 › Discord</span></div><header><div class="hero"><h1>Discord 设置</h1></div>
+    <span class="crumb">插件管理 › Discord</span>
+    <div id="save-bar" class="save-bar"><span id="save-status" role="status"></span>
+    <button class="primary" type="submit" form="discord-settings-form">保存更改</button></div></div><header><div class="hero"><h1>Discord 设置</h1></div>
     <dl class="summary"><div><dt>连接状态 · <a href="${base}/settings">刷新</a></dt><dd id="connection-status" role="status" class="${online ? 'online' : ''}">${escape(status)}</dd>
     <dd class="diagnostic" id="connection-diagnostic" ${lastError ? '' : 'hidden'}><small>${lastError ? '最近一次 · ' + escape(lastError) : ''}</small></dd>
     <dd class="diagnostic" id="connection-feedback" role="status" hidden></dd>
@@ -177,7 +179,7 @@ export function setupPage(ctx, api) {
     <div><dt>单图上限</dt><dd>${c.imageMode === 'off' ? '未启用' : activeModel ? imageLimitFor(c.imageLimitsMiB, activeModel.id) + ' MiB' : hostImageLimitMiB + ' MiB'}</dd></div></dl></header>
     <div class="layout"><nav id="settings-nav" aria-label="本页设置"><div class="brand"><svg viewBox="0 0 40 40" aria-hidden="true"><path fill="currentColor" d="M6 18c1 1 2 2 5 2 2-5 6-8 12-8 7 0 11 5 11 11 0 5-5 9-13 9-7 0-13-4-13-9-4-1-5-4-5-7l3 2Z"/><circle cx="27" cy="20" r="1.5" fill="#4b48ad"/><path d="M21 9c0-3 2-4 3-5m-4 5c-1-2-2-3-4-3" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg><div><b>WhaleLife</b><small>插件设置</small></div></div><p class="nav-title">本页设置</p>
       ${['connection','access','vision','image-limits'].map(navigationLink).join('')}</nav>
-    <div class="panels"><form method="post" action="${base}/save">${stamp}${hidden('section','')}
+    <div class="panels"><form id="discord-settings-form" method="post" action="${base}/save">${stamp}${hidden('section','')}
     <section id="connection">${heading('connection')}<div class="card">
     <label class="check"><input name="enabled" type="checkbox" ${c.enabled ? 'checked' : ''}>启用 Discord 连接</label>
     <p class="help">在「消息接收」的私聊或群聊中，至少填写一个私信用户或文字频道 ID。</p>
@@ -243,7 +245,7 @@ export function setupPage(ctx, api) {
     <div class="field"><label for="imageReasoning">识图思考模式</label><select id="imageReasoning" name="imageReasoning">
     ${[['auto','自动（DeepSeek Flash 尝试关闭）'],['none','尝试关闭'],['model','跟随模型设置']].map(([value,label]) => '<option value="'+value+'" '+(c.imageReasoning === value ? 'selected':'')+'>'+label+'</option>').join('')}</select></div>
     <div class="field"><label for="imageTimeout">每轮超时（秒）</label><input id="imageTimeout" name="imageTimeout" type="number" min="30" max="300" required value="${escape(c.imageTimeout)}"></div>
-    </div></section><div class="actions connection-actions"><button class="primary">保存连接设置</button><small>保存连接、消息接收和识图设置。单独调整连发策略或等待时间会直接生效。</small></div></form>
+    </div></section></form>
     <section id="image-limits">${heading('image-limits')}
     <p class="help" id="limits-info">选择辅助模型后，此上限也适用于直传。每个模型单独保存，立即对新消息生效。默认 ${defaultImageLimitMiB} MiB，可设 0.1 至 ${maxImageLimitMiB} MiB。</p>
     ${limitForms || '<p>请先在 WhaleLife 添加并启用识图模型。</p>'}</section>
@@ -294,8 +296,13 @@ export function setupPage(ctx, api) {
         replyIntent: f.replyIntent === 'on', inheritThreads: f.inheritThreads === 'on',
         owner: (f.owner || '').trim(), channels: [...new Set((f.channels || '').trim().split(/[\s,，]+/).filter(Boolean))],
         token: (f.token || '').trim() });
-      res.writeHead(303, { Location: base + '/settings' + (['connection','access','dm','guild','vision'].includes(f.section) ? '#' + f.section : ''), 'Cache-Control': 'no-store' }); res.end();
-    } catch (error) { page(res, '<h1>保存失败</h1><p>' + escape(error.message) + '</p>' + back, 400); }
+      const location = base + '/settings?saved=1' + (['connection','access','dm','guild','vision','image-limits'].includes(f.section) ? '#' + f.section : '');
+      if (req.headers.accept === 'application/json') return json(res,{location});
+      res.writeHead(303, { Location:location, 'Cache-Control': 'no-store' }); res.end();
+    } catch (error) {
+      if (req.headers.accept === 'application/json') return json(res,{error:error.message},400);
+      page(res, '<h1>保存失败</h1><p>' + escape(error.message) + '</p>' + back, 400);
+    }
   });
   ctx.web.api(base + '/image-limit', async (req, res) => {
     try {

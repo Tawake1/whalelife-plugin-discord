@@ -16,6 +16,7 @@ const sections = [
   ['dm', '私聊', '<path d="M20 15a3 3 0 0 1-3 3H8l-5 3V7a3 3 0 0 1 3-3h11a3 3 0 0 1 3 3z"/>'],
   ['guild', '群聊', '<path d="m10 3-3 18M17 3l-3 18M4 9h16M3 15h16"/>'],
   ['voice', '语音', '<rect x="9" y="2" width="6" height="13" rx="3"/><path d="M5 10a7 7 0 0 0 14 0M12 17v5m-4 0h8"/>'],
+  ['diagnostics', '连接与排查', '<path d="M2 12h5l3-8 4 16 3-8h5"/>'],
   ['vision', '图片识别', '<rect x="3" y="4" width="18" height="16" rx="3"/><circle cx="8" cy="9" r="1.4"/><path d="m4 17 5-5 4 4 3-3 4 4"/>'],
   ['image-limits', '各模型单图上限', '<path d="M4 7h16M4 17h16"/><rect x="8" y="4" width="3" height="6" rx="1"/><rect x="14" y="14" width="3" height="6" rx="1"/>'],
   ['binding', '私信会话绑定', '<path d="m10 14 4-4m-5 6-1 1a3.5 3.5 0 0 1-5-5l4-4a3.5 3.5 0 0 1 5 0m0 8a3.5 3.5 0 0 0 5 0l4-4a3.5 3.5 0 0 0-5-5l-1 1"/>'],
@@ -57,10 +58,6 @@ a:hover { text-decoration-thickness:2px }
 :focus-visible { outline:3px solid var(--accent); outline-offset:3px }
 .hero { display:flex; align-items:center; justify-content:space-between; gap:1rem; padding:1.65rem 0 }
 dt,.nav-title,small,.help { color:var(--muted); font-size:.9rem }
-.summary { border-block:1px solid var(--ink); display:grid; grid-template-columns:1.3fr 1fr .65fr; }
-.summary>div { padding:1rem 1.2rem; min-width:0; border-inline-start:1px solid var(--line) }
-.summary>div:first-child { border:0; padding-inline-start:0 }
-.summary dd { font-size:1.12rem; font-weight:700; margin-top:.18rem }
 .online { color:var(--on) }
 nav { align-self:start; position:sticky; top:1rem }
 .nav-title { font-weight:650; margin-bottom:.55rem }
@@ -94,10 +91,6 @@ code { font-family:"IBM Plex Mono",ui-monospace,monospace; overflow-wrap:anywher
 .detail p+p { margin-top:1rem }
 @media (max-width:35rem) {
   .hero { padding:1.25rem 0 }
-  .summary { grid-template-columns:1fr 1fr }
-  .summary>div { padding:.6rem .7rem }
-  .summary>div:first-child { grid-column:1/-1; border-bottom:1px solid var(--line) }
-  .summary>div:nth-child(2) { border-left:0; padding-left:0 }
   .field { grid-template-columns:minmax(0,1fr) }
   .field>label { padding:0 }
   .limit { grid-template-columns:minmax(0,1fr) auto }
@@ -105,8 +98,7 @@ code { font-family:"IBM Plex Mono",ui-monospace,monospace; overflow-wrap:anywher
   .unit { max-width:9rem }
 }
 ${themeStyles}
-.summary .reconnect { font-size:.85rem; min-height:2rem; margin-top:.3rem; padding:.2rem .55rem }
-.summary .diagnostic { font-weight:400; line-height:1.35; margin-top:.3rem }
+#reconnect-form {margin:.5rem 0 .85rem}
 #room-names { white-space:pre-line; font-size:.9rem; margin-block:.35rem }
 #sample-player { max-width:100%; margin-top:.5rem }
 .field[hidden] { display:none }
@@ -177,20 +169,14 @@ export function setupPage(ctx, api) {
     <span class="crumb">插件管理 › Discord</span>
     <div id="save-bar" class="save-bar"><span id="save-status" role="status"></span>
     <button class="primary" type="submit" form="discord-settings-form">保存更改</button></div></div><header><div class="hero"><h1>Discord 设置</h1></div>
-    <dl class="summary"><div><dt>连接状态 · <a href="${base}/settings">刷新</a></dt><dd id="connection-status" role="status" class="${online ? 'online' : ''}">${escape(status)}</dd>
-    <dd class="diagnostic" id="connection-diagnostic" ${lastError ? '' : 'hidden'}><small>${lastError ? '最近一次 · ' + escape(lastError) : ''}</small></dd>
-    <dd class="diagnostic" id="connection-feedback" role="status" hidden></dd>
-    <dd><form id="reconnect-form" data-status-url="${base}/status" method="post" action="${base}/reconnect">${hidden('revision', c.revision)}
-    <button type="submit" class="reconnect" title="使用已保存的设置重新登录 Discord" ${c.enabled ? '' : 'disabled'}>重新连接</button></form></dd></div>
-    <div><dt>图片处理</dt><dd>${c.imageMode === 'auto' ? '自动（优先直看）' : c.imageMode === 'off' ? '已关闭' : '始终转述'}</dd>
-    ${activeModel && c.imageMode !== 'off' ? '<dd><small>辅助模型 · '+escape(activeModel.name)+'</small></dd>' : ''}</div>
-    <div><dt>单图上限</dt><dd>${c.imageMode === 'off' ? '未启用' : activeModel ? imageLimitFor(c.imageLimitsMiB, activeModel.id) + ' MiB' : hostImageLimitMiB + ' MiB'}</dd></div></dl></header>
+</header>
     <div class="layout"><nav id="settings-nav" aria-label="本页设置"><div class="brand"><svg viewBox="0 0 40 40" aria-hidden="true"><path fill="currentColor" d="M6 18c1 1 2 2 5 2 2-5 6-8 12-8 7 0 11 5 11 11 0 5-5 9-13 9-7 0-13-4-13-9-4-1-5-4-5-7l3 2Z"/><circle cx="27" cy="20" r="1.5" fill="#4b48ad"/><path d="M21 9c0-3 2-4 3-5m-4 5c-1-2-2-3-4-3" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg><div><b>WhaleLife</b><small>插件设置</small></div></div><p class="nav-title">本页设置</p>
-      ${['connection','access','voice','vision','image-limits'].map(navigationLink).join('')}</nav>
+      ${['connection','access','voice','diagnostics','vision','image-limits'].map(navigationLink).join('')}</nav>
     <div class="panels"><form id="discord-settings-form" method="post" action="${base}/save">${stamp}${hidden('section','')}
     <section id="connection">${heading('connection')}<div class="card">
     <label class="check"><input name="enabled" type="checkbox" ${c.enabled ? 'checked' : ''}>启用 Discord 连接</label>
     <p class="help">在「消息接收」的私聊或群聊中，至少填写一个私信用户或文字频道 ID。</p>
+    <p class="help"><a href="#diagnostics">查看连接状态与错误记录</a></p>
     <p class="help" id="bot-account" ${account ? '' : 'hidden'}>Bot ID · <code>${escape(account)}</code></p>
     <div class="field"><label for="token">Bot Token</label><div><input id="token" type="password" name="token" maxlength="512" autocomplete="new-password" aria-describedby="token-help">
     <small id="token-help">${c.token ? '已保存 Token。留空可继续使用，填写新值会替换。' : '从 Discord Developer Portal 的 Bot 页面复制 Token。'}</small></div></div>
@@ -238,6 +224,7 @@ export function setupPage(ctx, api) {
     <p class="help">通话发起人 · <span id="call-owner">${escape(c.owner || '尚未设置')}</span>　<a href="#dm">去私聊设置修改</a></p>
     <div class="field"><label for="callChannel">语音频道 ID</label><div><textarea id="callChannel" name="callChannel" rows="3" spellcheck="false" aria-describedby="call-help call-channel-error room-names">${escape(c.callChannel)}</textarea>
     <div id="room-names" data-url="${base}/voice-rooms" role="status"></div>
+    <a href="#diagnostics">查看连接与排查</a>
     <small id="call-channel-error" role="status"></small>
     <small id="call-help">每行一个频道 ID，也可以用逗号分隔。留空关闭通话。进入其中一个频道后，在同一服务器的文字频道使用 /鲸鲸 加入，使用 /鲸鲸 离开 即可挂断。只有允许私信的用户可操作。</small></div></div>
     <div class="field"><label for="callGuest">通话好友 ID（最多 4 位）</label><div><textarea id="callGuest" name="callGuest" rows="4" aria-describedby="guest-help">${escape(c.callGuest || '')}</textarea>
@@ -258,11 +245,25 @@ export function setupPage(ctx, api) {
     <div class="field"><label for="imageMode">图片处理方式</label><select id="imageMode" name="imageMode">
     ${[['auto','自动（优先直看）'],['describe','始终转述'],['off','关闭']].map(([v,label]) => '<option value="'+v+'" '+(c.imageMode === v ? 'selected':'')+'>'+label+'</option>').join('')}</select></div>
     <div class="field"><label for="imageModel">辅助识图模型</label><div><select id="imageModel" name="imageModel" aria-describedby="vision-help"><option value="">不使用辅助模型</option>${imageOptions}</select>
+    <small id="saved-image-limit">当前已保存的单图上限 · ${c.imageMode === 'off' ? '未启用' : (activeModel ? imageLimitFor(c.imageLimitsMiB, activeModel.id) : hostImageLimitMiB) + ' MiB'}</small>
     <small id="vision-help">每条最多处理 10 张 PNG、JPEG 或 WebP。自动模式在 WhaleLife v0.1.5 起优先把原图交给主模型，直传每张最多 4 MiB、合计最多 16 MiB。旧宿主、直传超限或主模型明确拒绝图片时，可用所选辅助模型转述。</small></div></div>
     <div class="field"><label for="imageReasoning">识图思考模式</label><select id="imageReasoning" name="imageReasoning">
     ${[['auto','自动（DeepSeek Flash 尝试关闭）'],['none','尝试关闭'],['model','跟随模型设置']].map(([value,label]) => '<option value="'+value+'" '+(c.imageReasoning === value ? 'selected':'')+'>'+label+'</option>').join('')}</select></div>
     <div class="field"><label for="imageTimeout">每轮超时（秒）</label><input id="imageTimeout" name="imageTimeout" type="number" min="30" max="300" required value="${escape(c.imageTimeout)}"></div>
     </div></section></form>
+    <section id="diagnostics">${heading('diagnostics')}
+    <div class="card"><h3>Bot 连接状态</h3>
+    <p id="connection-status" role="status" class="${online ? 'online' : ''}">${escape(status)}</p>
+    <p id="connection-diagnostic" ${lastError ? '' : 'hidden'}><small>${lastError ? '最近一次 · ' + escape(lastError) : ''}</small></p>
+    <p id="connection-feedback" role="status" hidden></p>
+    <form id="reconnect-form" class="actions" data-status-url="${base}/status" method="post" action="${base}/reconnect">${hidden('revision', c.revision)}
+    <a id="refresh-connection" href="${base}/settings#diagnostics">刷新状态</a>
+    <button type="submit" title="使用已保存的设置重新登录 Discord" ${c.enabled ? '' : 'disabled'}>重新连接</button></form></div>
+    <div class="card"><h3>她没进语音房</h3>
+    <p id="diag-call"></p><div id="diag-rooms" style="white-space:pre-line;overflow-wrap:anywhere"></div>
+    <a href="#voice">修改语音房设置</a></div>
+    <div class="card"><h3>她进来了，但没回我</h3>
+    <p id="diag-time"></p><div id="diag-speech" role="status" style="overflow-wrap:anywhere">正在读取最近一次发言…</div></div></section>
     <section id="image-limits">${heading('image-limits')}
     <p class="help" id="limits-info">选择辅助模型后，此上限也适用于直传。每个模型单独保存，立即对新消息生效。默认 ${defaultImageLimitMiB} MiB，可设 0.1 至 ${maxImageLimitMiB} MiB。</p>
     ${limitForms || '<p>请先在 WhaleLife 添加并启用识图模型。</p>'}</section>
@@ -279,7 +280,7 @@ export function setupPage(ctx, api) {
       const f = await fields(req);
       await api.reconnect(f.revision);
       if (req.headers.accept === 'application/json') return json(res, api.connectionState());
-      res.writeHead(303, { Location: base + '/settings', 'Cache-Control': 'no-store' }); res.end();
+      res.writeHead(303, { Location: base + '/settings#diagnostics', 'Cache-Control': 'no-store' }); res.end();
     } catch (error) {
       if (req.headers.accept === 'application/json') return json(res, {error:error.message}, 409);
       page(res, '<h1>重新连接失败</h1><p>' + escape(error.message) + '</p>' + back, 409); }

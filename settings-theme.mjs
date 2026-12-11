@@ -113,6 +113,8 @@ function previewRoomNames() {
           if (room.kind === 'unknown') return room.id+' · Bot 暂时无法确认这个频道。';
           const label = room.id+' · '+room.server+' / '+room.name;
           if (room.kind === 'text') return label+'（这是文字频道，请选择语音频道）';
+          const missing = Object.entries(room.permissions || {}).filter(([,ok]) => !ok).map(([name]) => name);
+          if (missing.length) return label+'（缺少'+missing.join('、')+'权限）';
           return room.kind === 'voice' ? label : label+'（请选择普通语音频道）';
         }).join('\n') : 'Bot 离线，连接后会显示频道名称。';
         if (output.textContent !== text) output.textContent = text;
@@ -272,6 +274,27 @@ function watchConnection() {
     binding.form.elements.account.value = state.account;
     binding.disabled = !state.canBind;
     document.getElementById('binding-help').textContent = state.canBind ? '查看后可确认更改。' : '先连接 Bot，并保存允许私信的用户 ID。';
+    const voice = state.voiceDiagnostics || {rooms:[]};
+    const show = (id, text) => {
+      const el = document.getElementById(id);
+      if (el.textContent !== text) el.textContent = text;
+    };
+    show('diag-call', voice.roomStatus || '');
+    show('diag-rooms', voice.rooms.map(room => {
+      if (room.kind === 'offline') return room.id + ' · 连接 Bot 后可检查权限。';
+      if (room.kind === 'unknown') return room.id + ' · 找不到这个频道。请核对 ID，并确认 Bot 已加入服务器且能查看频道。';
+      const label = room.server + ' / ' + room.name + ' · ' + room.id;
+      if (room.kind !== 'voice') return label + ' · 请改填普通语音频道。';
+      if (!room.permissions) return label + ' · 权限暂时无法确认。';
+      const entries = Object.entries(room.permissions);
+      const missing = entries.filter(([,ok]) => !ok).map(([name]) => name);
+      const summary = entries.map(([name,ok]) => name + (ok ? ' ✓' : ' ✗')).join('　');
+      const action = missing.length ? '在 Discord 的此频道权限设置中，为 Bot 开启「' + missing.join('」「') + '」。' : '';
+      return [label,summary,action].filter(Boolean).join('\n');
+    }).join('\n\n') || '尚无已保存的语音房。');
+    const speech = voice.lastSpeech;
+    show('diag-time', speech ? new Date(speech.at).toLocaleString() + ' · 频道 ' + speech.room : '');
+    show('diag-speech', speech ? speech.steps.join(' → ') : '还没收到你的声音。接通后请说一句话。');
     const report = state.imageReport;
     document.getElementById('report-empty').hidden = Boolean(report);
     document.getElementById('image-report').hidden = !report;
@@ -312,13 +335,18 @@ function watchConnection() {
       if (request.signal.aborted) return;
       render(state);
       if (feedback.textContent === unavailable || feedback.textContent === unconfirmed) message('');
-      if (state.online || !state.enabled) delay = 10000;
+      if ((state.online || !state.enabled) && location.hash !== '#diagnostics') delay = 10000;
     } catch {
       if (!request.signal.aborted && !feedback.textContent) message(unavailable);
     } finally {
       if (!request.signal.aborted) schedule(delay);
     }
   }
+  document.getElementById('refresh-connection').addEventListener('click', event => {
+    if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+    event.preventDefault();
+    void read();
+  });
   form.addEventListener('submit', async event => {
     event.preventDefault();
     if (posting) return;
@@ -343,6 +371,9 @@ function watchConnection() {
   });
   document.addEventListener('visibilitychange', () => document.hidden ? pause() : schedule(0));
   window.addEventListener('pagehide', pause);
+  new MutationObserver(() => {
+    if (!document.getElementById('diagnostics').classList.contains('inactive')) schedule(0);
+  }).observe(document.getElementById('diagnostics'),{attributes:true,attributeFilter:['class']});
   window.addEventListener('pageshow', () => schedule(0));
   schedule(0);
 }
@@ -454,9 +485,6 @@ export const themeStyles = `
   header { grid-row:2; border:0 }
   .hero { padding:1.7rem 0 1rem }
   h1 { font-size:clamp(1.75rem,3vw,2.25rem); letter-spacing:-.035em }
-  .summary { border:1px solid var(--line); border-radius:.75rem; background:var(--panel); padding:.8rem 0; grid-template-columns:1fr 1.3fr .85fr }
-  .summary>div,.summary>div:first-child { padding:.12rem 1rem }
-  .summary dt { font-size:.82rem }
   .online::before { content:""; display:inline-block; width:.55rem; height:.55rem; margin-right:.45rem; border-radius:100%; background:var(--on) }
   .panels { grid-row:3; padding-bottom:2rem }
   section { border:0; padding:1.45rem 0 0 }
@@ -487,9 +515,6 @@ export const themeStyles = `
     .topbar:has(.save-bar:not([hidden])) .crumb { display:none }
   }
   @media(max-width:35rem) {
-    .summary>div,.summary>div:first-child { grid-column:auto; border-bottom:0; padding:.1rem .5rem }
-    .summary>div+div { border-inline-start:1px solid var(--line) }
-    .summary dd { font-size:.94rem }
     .field { grid-template-columns:minmax(0,1fr) }
     .detail { margin:1rem }
   }

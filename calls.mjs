@@ -28,6 +28,18 @@ function roomMatches(channel, speakers, bot) {
 
 export function createCalls({ctx, client, config, signal, receive, notify, driver = loadDriver}) {
   let active;
+  let lastSpeech;
+  let roomStatus = '尚未发起通话';
+  function step(turn, message) {
+    if (lastSpeech === turn.trace && !turn.signal.aborted && turn.trace.steps.at(-1) !== message)
+      turn.trace.steps.push(message);
+  }
+  function failed(turn, error) {
+    if (turn.trace.failed) return;
+    turn.trace.failed = true;
+    const reason = error instanceof VoiceNotice ? ' · ' + error.message : '';
+    step(turn, '此步失败' + reason);
+  }
   const recent = new Set();
   const inform = text => { if (!signal.aborted) void notify(text).catch(()=>{}); };
   const aliases = callAliases(config.callAliases);
@@ -50,6 +62,7 @@ export function createCalls({ctx, client, config, signal, receive, notify, drive
   function end(call, reason) {
     if (!call || active !== call) return;
     active = undefined;
+    roomStatus = reason || '通话已结束';
     call.roster?.context.clear();
     call.controller.abort();
     discardQueue(call);
@@ -114,6 +127,7 @@ export function createCalls({ctx, client, config, signal, receive, notify, drive
           const followUp = turn.invitation === turn.roster.invitation &&
             isFollowUp(speech, turn.invitation, turn.sender, turn.at);
           if (!directlyAddressed(speech, wakeNames) && !followUp) {
+            step(turn, '未叫到名字，已跳过回复');
             if (speech) turn.roster.context.remember(turn, speech);
             continue;
           }
@@ -121,12 +135,14 @@ export function createCalls({ctx, client, config, signal, receive, notify, drive
           text = turn.roster.context.take(heard);
         }
         turn.messageId = randomUUID();
+        step(turn, '等待聊天模型回复');
         const result = await receive({peer:turn.roster.peer,sender:turn.sender,messageId:turn.messageId,
           ...(turn.nickname && {senderProfile:{nickname:turn.nickname}}),text},{signal:turn.signal});
         if (result.status !== 'sent') throw Error('通话回复未完成');
       } catch (error) {
+        failed(turn,error);
         if (!turn.signal.aborted) inform(error instanceof VoiceNotice ? error.message : '这句通话未完成，请再说一次。');
-      } finally { call.turn = undefined; }
+      } finally { turn.signal.removeEventListener('abort',turn.onAbort); call.turn = undefined; }
     }
   }
 
@@ -135,7 +151,8 @@ export function createCalls({ctx, client, config, signal, receive, notify, drive
       const {audio,error} = await turn.capture;
       turn.signal.throwIfAborted();
       if (error) throw error;
-      if (!audio) return {};
+      if (!audio) { step(turn,'未收到有效音频，请再说一次'); return {}; }
+      step(turn, config.voiceMode === 'direct' ? '原声直听' : '语音转写');
       const model = config.voiceMode === 'direct' ? config.listeningModel : config.sttModel;
       const heard = await hearAudio(ctx,{mode:config.voiceMode,model,mime:'audio/wav',
         signal:turn.signal,loadAudio:()=>audio,addressedOnly:Boolean(playback || turn.addressedOnly)});
@@ -143,8 +160,10 @@ export function createCalls({ctx, client, config, signal, receive, notify, drive
       const speech = config.voiceMode === 'direct' ? heard.split('【听感】', 1)[0].trim() : heard;
       if (playback && asksToStop(speech, names())) {
         if (call.turn?.playback === playback && turn.roster === call.roster) playback.abort();
+        step(turn, '已识别暂停指令');
         return {};
       }
+      step(turn, '已听取发言');
       return {heard,speech};
     } catch (error) { return {error}; }
     finally { if (playback) turn.roster.probes.delete(turn.sender); }
@@ -173,6 +192,12 @@ export function createCalls({ctx, client, config, signal, receive, notify, drive
     })();
     const turn = {sender:id,nickname,at:Date.now(),roster,controller,signal,capture,
       addressedOnly:config.callOnName && roster.speakers.size > 1, invitation:roster.invitation};
+    turn.trace = {at:turn.at, room:call.channel.id, steps:['已收到发言']};
+    lastSpeech = turn.trace;
+    turn.onAbort = () => {
+      if (lastSpeech === turn.trace) turn.trace.steps.push('处理已中止');
+    };
+    signal.addEventListener('abort', turn.onAbort, {once:true});
     if (playback) {
       // Recognize a possible stop without waiting behind the audio it needs to interrupt.
       roster.probes.set(id,turn);
@@ -180,6 +205,9 @@ export function createCalls({ctx, client, config, signal, receive, notify, drive
       if (queued) {
         // The pending chat keeps its place. Only check the newer utterance for a stop.
         void turn.probe.then(({error}) => {
+          if (error) failed(turn,error);
+          else step(turn, '播报中指令检查完毕');
+          turn.signal.removeEventListener('abort',turn.onAbort);
           if (error && !signal.aborted) inform('没听清播报中的指令，请再说一次。');
         });
         return;
@@ -194,6 +222,8 @@ export function createCalls({ctx, client, config, signal, receive, notify, drive
     const controller = new AbortController();
     const call = {controller,guildId:serverRoom?.guild.id,queue:[],signal:controller.signal,callerId:input.sender,callerNickname:input.senderProfile?.nickname};
     active = call;
+    lastSpeech = undefined;
+    roomStatus = '正在连接语音房';
     try {
       let roomId = roomIds[0];
       if (!serverRoom && roomIds.length > 1) {
@@ -229,6 +259,7 @@ export function createCalls({ctx, client, config, signal, receive, notify, drive
       call.signal.throwIfAborted();
       if (!roomMatches(channel,call.roster.speakers,client.user.id)) throw new VoiceNotice('频道成员已变动，请重新发起通话。');
       call.driver.onSpeaker(id => { void speak(call,id); });
+      roomStatus = '已接通 · ' + (channel.name || channel.id);
       const count = call.roster.speakers.size;
       if (serverRoom) return (count > 1 ? '组队通话已接通，共 '+count+' 人。' : '已接通，可以开始说话了。')+'使用 /鲸鲸 离开 可结束通话。';
       if (count > 1) return '组队通话已接通，共 '+count+' 人。发「鲸鲸挂断」可结束。';
@@ -236,11 +267,13 @@ export function createCalls({ctx, client, config, signal, receive, notify, drive
     } catch (error) {
       if (active !== call) return serverRoom ? '本次呼叫已结束。' : undefined;
       end(call);
-      return error instanceof VoiceNotice ? error.message : '未能连接语音频道。请检查 Bot 的频道权限和语音 UDP 网络，再重新发起通话。';
+      roomStatus = error instanceof VoiceNotice ? error.message : '未能连接语音频道。请检查 Bot 的频道权限和语音 UDP 网络，再重新发起通话。';
+      return roomStatus;
     }
   }
 
   return {
+    diagnostics() { return {roomStatus, lastSpeech}; },
     disconnect() { end(active,'语音通话已断开。'); },
     serverControl(input,guildId,action) {
       const guild = client.guilds.cache.get(guildId);
@@ -251,8 +284,10 @@ export function createCalls({ctx, client, config, signal, receive, notify, drive
         return this.control(input,'鲸鲸挂断');
       }
       const roomId = guild.voiceStates.cache.get(input.sender)?.channelId;
-      if (!allowed.includes(roomId))
+      if (!allowed.includes(roomId)) {
+        if (!active) roomStatus = '发起人尚未进入此服务器已设置的语音房。';
         return '请先进入 '+allowed.map(id => '<#'+id+'>').join(' 或 ')+'，然后再用 /鲸鲸 加入。';
+      }
       const room = guild.channels.cache.get(roomId);
       const solo = roomMatches(room,new Set([input.sender]),client.user.id);
       return this.control(input,solo ? '鲸鲸通话' : '鲸鲸组队通话',room);
@@ -273,18 +308,24 @@ export function createCalls({ctx, client, config, signal, receive, notify, drive
           turn.messageId !== message.replyTo || !roomMatches(call.channel,call.roster.speakers,client.user.id))
         throw Error('通话成员已变动或通话已经结束');
       const deliverySignal = AbortSignal.any([turn.signal,outerSignal]);
-      const audio = await synthesizeReply(ctx,config.ttsModel,config.ttsVoice,message.text,deliverySignal);
+      step(turn, '回复已生成，正在合成语音');
+      let audio;
+      try { audio = await synthesizeReply(ctx,config.ttsModel,config.ttsVoice,message.text,deliverySignal); }
+      catch (error) { failed(turn,error); throw error; }
       deliverySignal.throwIfAborted();
       turn.delivering = true;
       const playback = new AbortController();
       turn.playback = playback;
       try {
+        step(turn, '正在播放');
         await call.driver.play(audio.data,AbortSignal.any([deliverySignal,playback.signal]));
+        step(turn, playback.signal.aborted ? '播报已打断' : '播放完成');
         if (turn.addressedOnly && turn.roster === call.roster && !playback.signal.aborted)
           turn.roster.invitation = {sender:turn.sender,from:Date.now()};
       } catch (error) {
         deliverySignal.throwIfAborted();
-        if (!playback.signal.aborted) throw error;
+        if (!playback.signal.aborted) { failed(turn,error); throw error; }
+        step(turn, '播报已打断');
         // The listener intentionally ended delivery. Retrying would replay the stopped reply.
       } finally {
         turn.played = true;

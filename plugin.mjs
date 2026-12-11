@@ -3,7 +3,7 @@
  */
 import { isDeepStrictEqual } from 'node:util';
 import { randomUUID } from 'node:crypto';
-import { ChannelType, Events } from 'discord.js';
+import { ChannelType, Events, PermissionFlagsBits } from 'discord.js';
 import { allowedChannel, deliver, incoming, snowflake, startImageTyping } from './transport.mjs';
 import { registerCommand, handleCommand, voiceCommand } from './commands.mjs';
 import { attachmentHint, describePictures, hostImageLimitMiB, imageAttachments, imageLimitFor, imageNote, maxImageLimitMiB, validImageLimit } from './images.mjs';
@@ -128,6 +128,7 @@ export async function startPlugin(ctx, makeClient, downloadImage = fetch, callDr
       },
       notify:text=>deliver(client.rest,{account:run.account,peer:'dm:'+current.owner,text,deliveryId:randomUUID()},
         current,run.account,signal,client.channels)});
+    if (calls) run.calls = calls;
     function recordImages(messageId, routes) {
       run.imageReport = {messageId, ...routes};
     }
@@ -408,8 +409,29 @@ export async function startPlugin(ctx, makeClient, downloadImage = fetch, callDr
 
   ctx.effect(() => scheduleReceiptCleanup(ctx));
   ctx.effect(() => stop);
+  function voiceRooms(value) {
+    const ids = voiceChannelIds(value);
+    if (status !== '已连接' || !active) return {online:false, rooms:ids.map(id => ({id,kind:'offline'}))};
+    const rooms = ids.map(id => {
+      const channel = active.client.channels.cache.get(id);
+      if (!channel?.guild?.available) return {id, kind:'unknown'};
+      const permissions = channel.type === ChannelType.GuildVoice && channel.permissionsFor?.(active.client.user);
+      return {id, ...(permissions && {permissions:{
+        '查看频道':permissions.has(PermissionFlagsBits.ViewChannel),
+        '连接':permissions.has(PermissionFlagsBits.Connect),
+        '说话':permissions.has(PermissionFlagsBits.Speak)
+      }}), server:channel.guild.name, name:channel.name,
+        kind:channel.type === ChannelType.GuildVoice ? 'voice' : channel.isTextBased() ? 'text' : 'other'};
+    });
+    return {online:true, rooms};
+  }
+  function roomChecks() {
+    try { return voiceRooms(config.callChannel).rooms; }
+    catch { return []; }
+  }
   const connectionState = () => ({
     status: [status, active?.commandNotice, active?.voiceCommandNotice].filter(Boolean).join(' · '), lastError,
+    ...(config.callChannel && {voiceDiagnostics:{rooms:roomChecks(), ...active?.calls?.diagnostics()}}),
     online: status === '已连接', enabled: config.enabled,
     ...(active?.imageReport && {imageReport: {
       original:active.imageReport.original, described:active.imageReport.described, skipped:active.imageReport.skipped,
@@ -421,15 +443,8 @@ export async function startPlugin(ctx, makeClient, downloadImage = fetch, callDr
   setupPage(ctx, {
     connectionState,
     voiceRooms(value) {
-      const ids = voiceChannelIds(value);
-      if (status !== '已连接' || !active) return {online:false, rooms:[]};
-      const rooms = ids.map(id => {
-        const channel = active.client.channels.cache.get(id);
-        if (!channel?.guild?.available) return {id, kind:'unknown'};
-        return {id, server:channel.guild.name, name:channel.name,
-          kind:channel.type === ChannelType.GuildVoice ? 'voice' : channel.isTextBased() ? 'text' : 'other'};
-      });
-      return {online:true, rooms};
+      const result = voiceRooms(value);
+      return result.online ? result : {online:false, rooms:[]};
     },
     async sampleVoice(model, voice, signal) {
       if (!ctx.models.list('tts').some(m => m.id === model))

@@ -263,7 +263,8 @@ export function setupPage(ctx, api) {
     <p id="diag-call"></p><div id="diag-rooms" style="white-space:pre-line;overflow-wrap:anywhere"></div>
     <a href="#voice">修改语音房设置</a></div>
     <div class="card"><h3>她进来了，但没回我</h3>
-    <p id="diag-time"></p><div id="diag-speech" role="status" style="overflow-wrap:anywhere">正在读取最近一次发言…</div></div></section>
+    <p id="diag-time"></p><div id="diag-speech" role="status" style="overflow-wrap:anywhere">正在读取最近一次发言…</div>
+    <p class="help" id="diag-tts-help" hidden>去<a href="#voice">语音 → 听与说</a>点「试听音色」，检查当前语音合成服务。</p></div></section>
     <section id="image-limits">${heading('image-limits')}
     <p class="help" id="limits-info">选择辅助模型后，此上限也适用于直传。每个模型单独保存，立即对新消息生效。默认 ${defaultImageLimitMiB} MiB，可设 0.1 至 ${maxImageLimitMiB} MiB。</p>
     ${limitForms || '<p>请先在 WhaleLife 添加并启用识图模型。</p>'}</section>

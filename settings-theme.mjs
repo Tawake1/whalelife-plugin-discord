@@ -293,6 +293,7 @@ function watchConnection() {
       return [label,summary,action].filter(Boolean).join('\n');
     }).join('\n\n') || '尚无已保存的语音房。');
     const speech = voice.lastSpeech;
+    document.getElementById('diag-tts-help').hidden = speech?.failedStage !== 'tts';
     show('diag-time', speech ? new Date(speech.at).toLocaleString() + ' · 频道 ' + speech.room : '');
     show('diag-speech', speech ? speech.steps.join(' → ') : '还没收到你的声音。接通后请说一句话。');
     const report = state.imageReport;

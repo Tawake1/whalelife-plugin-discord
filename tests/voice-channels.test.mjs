@@ -27,7 +27,13 @@ test('第二个许可房间可由私信及服务器命令接通，其他服务�
   const calls = createCalls({ctx:{}, client,config:{owner,callChannel:first+'\n'+second},signal:new AbortController().signal,
     driver:async()=>({connectRoom(channel){ joined.push(channel.id); return {ready:async()=>{},onSpeaker(){}}; }})});
   const input = messageId => ({messageId,sender:owner});
+  const wrongServer = await calls.serverControl(input('wrong-guild'),'elsewhere','加入');
+  assert.match(wrongServer,/所属服务器/);
+  assert.equal(calls.diagnostics().roomStatus,wrongServer);
   assert.match(await calls.control(input('dm'),'鲸鲸通话'),/已接通/);
+  await calls.serverControl(input('wrong-while-connected'),'elsewhere','加入');
+  assert.ok(calls.diagnostics().roomStatus.startsWith('已接通'));
+  assert.ok(calls.diagnostics().roomStatus.endsWith(wrongServer));
   assert.match(await calls.serverControl(input('wrong'),'a','离开'),/当前服务器没有/);
   assert.match(await calls.serverControl(input('leave'),'b','离开'),/已挂断/);
   assert.match(await calls.serverControl(input('join'),'b','加入'),/已接通/);

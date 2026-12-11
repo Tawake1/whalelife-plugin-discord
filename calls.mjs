@@ -29,6 +29,7 @@ function roomMatches(channel, speakers, bot) {
 export function createCalls({ctx, client, config, signal, receive, notify, driver = loadDriver}) {
   let active;
   let lastSpeech;
+  let commandNotice = '';
   let roomStatus = '尚未发起通话';
   function step(turn, message) {
     if (lastSpeech === turn.trace && !turn.signal.aborted && turn.trace.steps.at(-1) !== message)
@@ -62,6 +63,7 @@ export function createCalls({ctx, client, config, signal, receive, notify, drive
   function end(call, reason) {
     if (!call || active !== call) return;
     active = undefined;
+    commandNotice = '';
     roomStatus = reason || '通话已结束';
     call.roster?.context.clear();
     call.controller.abort();
@@ -123,7 +125,7 @@ export function createCalls({ctx, client, config, signal, receive, notify, drive
         let text = '【语音通话】' + heard;
         if (turn.addressedOnly) {
           const wakeNames = names();
-          if (!wakeNames.length) throw new VoiceNotice('当前聊天人格缺少名字，请在「消息接收 → 群聊」填写通话昵称。');
+          if (!wakeNames.length) throw new VoiceNotice('当前聊天人格缺少名字，请在「语音 → 通话互动」填写通话昵称。');
           const followUp = turn.invitation === turn.roster.invitation &&
             isFollowUp(speech, turn.invitation, turn.sender, turn.at);
           if (!directlyAddressed(speech, wakeNames) && !followUp) {
@@ -222,6 +224,7 @@ export function createCalls({ctx, client, config, signal, receive, notify, drive
     const controller = new AbortController();
     const call = {controller,guildId:serverRoom?.guild.id,queue:[],signal:controller.signal,callerId:input.sender,callerNickname:input.senderProfile?.nickname};
     active = call;
+    commandNotice = '';
     lastSpeech = undefined;
     roomStatus = '正在连接语音房';
     try {
@@ -273,12 +276,18 @@ export function createCalls({ctx, client, config, signal, receive, notify, drive
   }
 
   return {
-    diagnostics() { return {roomStatus, lastSpeech}; },
+    diagnostics() { return {roomStatus: [roomStatus,commandNotice].filter(Boolean).join(' · '), lastSpeech}; },
     disconnect() { end(active,'语音通话已断开。'); },
     serverControl(input,guildId,action) {
       const guild = client.guilds.cache.get(guildId);
       const allowed = roomIds.filter(id => guild?.channels.cache.has(id));
-      if (!allowed.length) return '请在设置的语音房所属服务器使用这个命令。';
+      commandNotice = '';
+      if (!allowed.length) {
+        const message = '请在设置的语音房所属服务器使用这个命令。';
+        if (active) commandNotice = message;
+        else roomStatus = message;
+        return message;
+      }
       if (action === '离开') {
         if (active && active.guildId !== guildId) return '当前服务器没有进行中的语音通话。';
         return this.control(input,'鲸鲸挂断');
@@ -311,7 +320,11 @@ export function createCalls({ctx, client, config, signal, receive, notify, drive
       step(turn, '回复已生成，正在合成语音');
       let audio;
       try { audio = await synthesizeReply(ctx,config.ttsModel,config.ttsVoice,message.text,deliverySignal); }
-      catch (error) { failed(turn,error); throw error; }
+      catch (error) {
+        if (!deliverySignal.aborted) turn.trace.failedStage = 'tts';
+        failed(turn,error);
+        throw error;
+      }
       deliverySignal.throwIfAborted();
       turn.delivering = true;
       const playback = new AbortController();

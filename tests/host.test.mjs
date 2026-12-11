@@ -762,6 +762,16 @@ test('独立宿主进程：配置、网页续聊、频道/讨论串隔离、多�
   assert.ok(calls.at(-1).includes('"sender":"'+owner+'"'));
   assert.doesNotMatch(calls.at(-1),/网页私信暗号/);
   assert.equal(speechRequests.length,speechBeforeCall+1);
+  const diagnostics = async () => (await request('/plugins/discord/status')).json();
+  const trace = (await diagnostics()).voiceDiagnostics.lastSpeech;
+  assert.ok(trace.at > 0);
+  assert.deepEqual(trace.steps,['已收到发言','语音转写','已听取发言','等待聊天模型回复','回复已生成，正在合成语音','正在播放','播放完成']);
+  assert.doesNotMatch(JSON.stringify(trace),/港口月亮|我说的是月亮/);
+  synthesisStatus = 503;
+  await service().speak(owner);
+  await until(async () => (await diagnostics()).voiceDiagnostics.lastSpeech.steps.some(step=>step.includes('HTTP 503')));
+  synthesisStatus = 200;
+  assert.equal((await diagnostics()).voiceDiagnostics.lastSpeech.failedStage,'tts');
   assert.match(await sendAndRead({...dm,id:fresh(542),content:'鲸鲸挂断'}),/已挂断/);
   assert.deepEqual(await service().joined(),[room,'left']);
   assert.equal((await request('/plugins/discord/save',{...roomSettings,voiceMode:'direct',listeningModel:'omni',revision:await revision()})).status,303);

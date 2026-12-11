@@ -151,7 +151,7 @@ export async function readVoice(ctx, {mode = 'stt', model, account, channel, mes
 
 export async function hearAudio(ctx, {mode, model, signal, mime, loadAudio, addressedOnly = false}) {
   const direct = mode === 'direct';
-  if (!direct && !model) throw new VoiceNotice('私信语音转写已关闭。请在 Discord 设置的「消息接收」里选择语音识别模型。');
+  if (!direct && !model) throw new VoiceNotice('私信语音转写已关闭。请在 Discord 设置的「语音 → 听与说」里选择语音转写模型。');
   let stage = '读取语音模型配置';
   let dispatcher;
   try {

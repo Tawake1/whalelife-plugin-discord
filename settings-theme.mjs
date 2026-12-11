@@ -1,6 +1,7 @@
 /*! Copyright (c) 2026 WhaleLife Discord plugin contributors.
  * SPDX-License-Identifier: AGPL-3.0-only. See LICENSE-ADDITIONAL.
  */
+import { voiceChannelIds } from './voice-channels.mjs';
 import { createHash } from 'node:crypto';
 
 function setupNavigation() {
@@ -61,6 +62,34 @@ function setupNavigation() {
   showCurrentSection();
   document.documentElement.classList.add('interactive');
 }
+function setupVoiceSettings() {
+  const form = document.getElementById('discord-settings-form');
+  if (!form) return;
+  const {voiceMode, callChannel, owner, sttModel, listeningModel, ttsModel} = form.elements;
+  const error = document.getElementById('call-channel-error');
+  function update() {
+    let message = '';
+    let rooms = [];
+    try { rooms = voiceChannelIds(callChannel.value); }
+    catch (cause) { message = cause.message; }
+    callChannel.setCustomValidity(message);
+    callChannel.setAttribute('aria-invalid', String(Boolean(message)));
+    error.textContent = message;
+    const direct = voiceMode.value === 'direct';
+    listeningModel.closest('.field').hidden = !direct;
+    sttModel.closest('.field').hidden = direct;
+    listeningModel.required = direct;
+    sttModel.required = !direct && rooms.length > 0;
+    ttsModel.required = owner.required = rooms.length > 0;
+    document.getElementById('call-owner').textContent = owner.value.trim() || '尚未设置';
+  }
+  for (const field of [voiceMode, callChannel, owner]) {
+    field.addEventListener('input', update);
+    field.addEventListener('change', update);
+  }
+  update();
+}
+
 function watchSettingsEdits() {
   const form = document.getElementById('discord-settings-form');
   if (!form) return;
@@ -289,7 +318,7 @@ function previewBubbles() {
   });
 }
 
-export const appearanceScript = 'document.addEventListener("DOMContentLoaded",' + setupNavigation.toString() + ');document.addEventListener("DOMContentLoaded",' + watchConnection.toString() + ');document.addEventListener("DOMContentLoaded",' + previewQuietTime.toString() + ');document.addEventListener("DOMContentLoaded",' + previewBubbles.toString() + ');document.addEventListener("DOMContentLoaded",' + watchSettingsEdits.toString() + ');';
+export const appearanceScript = voiceChannelIds.toString() + ';document.addEventListener("DOMContentLoaded",' + setupVoiceSettings.toString() + ');document.addEventListener("DOMContentLoaded",' + setupNavigation.toString() + ');document.addEventListener("DOMContentLoaded",' + watchConnection.toString() + ');document.addEventListener("DOMContentLoaded",' + previewQuietTime.toString() + ');document.addEventListener("DOMContentLoaded",' + previewBubbles.toString() + ');document.addEventListener("DOMContentLoaded",' + watchSettingsEdits.toString() + ');';
 export const scriptHash = createHash('sha256').update(appearanceScript).digest('base64');
 
 export const themeStyles = `

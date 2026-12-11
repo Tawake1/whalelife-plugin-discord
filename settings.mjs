@@ -4,6 +4,7 @@
 import { defaultImageLimitMiB, hostImageLimitMiB, imageLimitFor, maxImageLimitMiB } from './images.mjs';
 
 import { bubbleDefaults, replyBubbles, validateBubbles } from './bubbles.mjs';
+import { voiceChannelIds } from './voice-channels.mjs';
 import { appearanceScript, scriptHash, themeStyles } from './settings-theme.mjs';
 
 const base = '/plugins/discord';
@@ -13,6 +14,7 @@ const sections = [
   ['access', '消息接收', '<path d="M20 11a8 8 0 0 1-8 8H8l-5 2 1.5-5A8 8 0 1 1 20 11Z"/>'],
   ['dm', '私聊', '<path d="M20 15a3 3 0 0 1-3 3H8l-5 3V7a3 3 0 0 1 3-3h11a3 3 0 0 1 3 3z"/>'],
   ['guild', '群聊', '<path d="m10 3-3 18M17 3l-3 18M4 9h16M3 15h16"/>'],
+  ['voice', '语音', '<rect x="9" y="2" width="6" height="13" rx="3"/><path d="M5 10a7 7 0 0 0 14 0M12 17v5m-4 0h8"/>'],
   ['vision', '图片识别', '<rect x="3" y="4" width="18" height="16" rx="3"/><circle cx="8" cy="9" r="1.4"/><path d="m4 17 5-5 4 4 3-3 4 4"/>'],
   ['image-limits', '各模型单图上限', '<path d="M4 7h16M4 17h16"/><rect x="8" y="4" width="3" height="6" rx="1"/><rect x="14" y="14" width="3" height="6" rx="1"/>'],
   ['binding', '私信会话绑定', '<path d="m10 14 4-4m-5 6-1 1a3.5 3.5 0 0 1-5-5l4-4a3.5 3.5 0 0 1 5 0m0 8a3.5 3.5 0 0 0 5 0l4-4a3.5 3.5 0 0 0-5-5l-1 1"/>'],
@@ -104,6 +106,9 @@ code { font-family:"IBM Plex Mono",ui-monospace,monospace; overflow-wrap:anywher
 ${themeStyles}
 .summary .reconnect { font-size:.85rem; min-height:2rem; margin-top:.3rem; padding:.2rem .55rem }
 .summary .diagnostic { font-weight:400; line-height:1.35; margin-top:.3rem }
+.field[hidden] { display:none }
+#call-channel-error:not(:empty) { color:#ffb4ab }
+.call-interaction summary { cursor:pointer; font-weight:700 }
 #bubble-pattern-field[hidden],.quiet-preview[hidden],#image-report[hidden],#report-empty[hidden] {display:none}
 .image-report {border-bottom:1px solid var(--line);padding-bottom:1rem;margin-bottom:1rem}
 #report-skipped {white-space:pre-line}
@@ -178,7 +183,7 @@ export function setupPage(ctx, api) {
     ${activeModel && c.imageMode !== 'off' ? '<dd><small>辅助模型 · '+escape(activeModel.name)+'</small></dd>' : ''}</div>
     <div><dt>单图上限</dt><dd>${c.imageMode === 'off' ? '未启用' : activeModel ? imageLimitFor(c.imageLimitsMiB, activeModel.id) + ' MiB' : hostImageLimitMiB + ' MiB'}</dd></div></dl></header>
     <div class="layout"><nav id="settings-nav" aria-label="本页设置"><div class="brand"><svg viewBox="0 0 40 40" aria-hidden="true"><path fill="currentColor" d="M6 18c1 1 2 2 5 2 2-5 6-8 12-8 7 0 11 5 11 11 0 5-5 9-13 9-7 0-13-4-13-9-4-1-5-4-5-7l3 2Z"/><circle cx="27" cy="20" r="1.5" fill="#4b48ad"/><path d="M21 9c0-3 2-4 3-5m-4 5c-1-2-2-3-4-3" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg><div><b>WhaleLife</b><small>插件设置</small></div></div><p class="nav-title">本页设置</p>
-      ${['connection','access','vision','image-limits'].map(navigationLink).join('')}</nav>
+      ${['connection','access','voice','vision','image-limits'].map(navigationLink).join('')}</nav>
     <div class="panels"><form id="discord-settings-form" method="post" action="${base}/save">${stamp}${hidden('section','')}
     <section id="connection">${heading('connection')}<div class="card">
     <label class="check"><input name="enabled" type="checkbox" ${c.enabled ? 'checked' : ''}>启用 Discord 连接</label>
@@ -187,23 +192,7 @@ export function setupPage(ctx, api) {
     <div class="field"><label for="token">Bot Token</label><div><input id="token" type="password" name="token" maxlength="512" autocomplete="new-password" aria-describedby="token-help">
     <small id="token-help">${c.token ? '已保存 Token。留空可继续使用，填写新值会替换。' : '从 Discord Developer Portal 的 Bot 页面复制 Token。'}</small></div></div>
     <div class="field"><label for="persona">聊天人格</label><select id="persona" name="persona">${options}</select></div></div></section>
-    <section id="access">${heading('access')}${bubbleSettings(c.bubbles)}<div class="card">
-    <h3>共用语音设置</h3><p class="help">以下设置用于私聊语音留言和服务器语音通话。</p>
-    <div class="field"><label for="voiceMode">语音输入方式</label><select id="voiceMode" name="voiceMode">
-    <option value="stt" ${c.voiceMode === 'direct' ? '' : 'selected'}>语音转写（默认）</option>
-    <option value="direct" ${c.voiceMode === 'direct' ? 'selected' : ''}>原声直听（辅助模型）</option></select></div>
-    <div class="field"><label for="listeningModel">原声直听模型</label><div><select id="listeningModel" name="listeningModel" aria-describedby="listening-help">
-    <option value="">请选择模型</option>${listeningModels.map(m => '<option value="'+escape(m.id)+'"'+(m.id===c.listeningModel?' selected':'')+'>'+escape(m.name)+'</option>').join('')}</select>
-    <small id="listening-help">直听模式仅向所选模型发送原声，鲸鲸根据它听到的内容与语气回复。请先在 WhaleLife 添加 Qwen/Qwen3-Omni-30B-A3B-Instruct 对话模型。请求失败时会提示重发。</small></div></div>
-    <div class="field"><label for="sttModel">语音转写模型</label><div><select id="sttModel" name="sttModel" aria-describedby="stt-help">
-    <option value="">关闭语音转写</option>${speechModels.map(m => '<option value="'+escape(m.id)+'"'+(m.id===c.sttModel?' selected':'')+'>'+escape(m.name)+'</option>').join('')}</select>
-    <small id="stt-help">将私聊留言或频道发言转成文字。STT 服务需支持 OpenAI 兼容接口，留言使用 Ogg Opus，通话使用 WAV。</small></div></div>
-    <div class="field"><label for="ttsModel">语音回复模型</label><div><select id="ttsModel" name="ttsModel" aria-describedby="tts-help">
-    <option value="">关闭（文字回复）</option>${ttsModels.map(m => '<option value="'+escape(m.id)+'"'+(m.id===c.ttsModel?' selected':'')+'>'+escape(m.name)+'</option>').join('')}</select>
-    <small id="tts-help">私聊中，以语音留言开头的一轮会收到 MP3，合成失败时回文字。频道通话会播放合成的回复。</small></div></div>
-    <div class="field"><label for="ttsVoice">回复音色 ID</label><div><input id="ttsVoice" name="ttsVoice" maxlength="256" value="${escape(c.ttsVoice || '')}">
-    <small>填写服务商提供的音色 ID，或留空沿用模型参数里的 voice。</small></div></div>
-    </div></section>
+    <section id="access">${heading('access')}${bubbleSettings(c.bubbles)}</section>
     <section id="dm">${heading('dm')}<div class="card">
     <div class="field"><label for="owner">允许私信的用户 ID</label><div><input id="owner" name="owner" value="${escape(c.owner)}" inputmode="numeric" aria-describedby="owner-help">
     <small id="owner-help">留空关闭私信。在 Discord 开启开发者模式后，右键用户头像即可复制 ID。</small></div></div>
@@ -221,18 +210,39 @@ export function setupPage(ctx, api) {
     <label class="check"><input name="inheritThreads" type="checkbox" ${c.inheritThreads ? 'checked':''}>允许上述频道下的讨论串</label>
     <label class="check"><input name="replyIntent" type="checkbox" aria-describedby="reply-help" ${c.replyIntent ? 'checked':''}>接收回复 Bot 时未 @ 它的消息</label>
     <p class="help" id="reply-help">使用此选项前，请在 Discord Developer Portal → Bot 开启 Message Content Intent。</p></div>
-    <div class="card"><h3>语音通话</h3>
-    <div class="field"><label for="callChannel">语音频道 ID</label><div><input id="callChannel" name="callChannel" inputmode="numeric" value="${escape(c.callChannel || '')}" aria-describedby="call-help">
-    <small id="call-help">留空关闭通话。进入该频道后，在同一服务器的文字频道使用 /鲸鲸 加入，使用 /鲸鲸 离开 即可挂断。只有允许私信的用户可操作。语音模型在「消息接收」中设置。</small></div></div>
+    </section>
+    <section id="voice">${heading('voice')}<div class="card">
+    <h3>听与说</h3><p class="help">以下设置用于私聊语音留言和服务器语音通话。</p>
+    <div class="field"><label for="voiceMode">语音输入方式</label><select id="voiceMode" name="voiceMode">
+    <option value="stt" ${c.voiceMode === 'direct' ? '' : 'selected'}>语音转写（默认）</option>
+    <option value="direct" ${c.voiceMode === 'direct' ? 'selected' : ''}>原声直听（辅助模型）</option></select></div>
+    <div class="field"><label for="listeningModel">原声直听模型</label><div><select id="listeningModel" name="listeningModel" aria-describedby="listening-help">
+    <option value="">请选择模型</option>${listeningModels.map(m => '<option value="'+escape(m.id)+'"'+(m.id===c.listeningModel?' selected':'')+'>'+escape(m.name)+'</option>').join('')}</select>
+    <small id="listening-help">直听模式仅向所选模型发送原声，鲸鲸根据它听到的内容与语气回复。请先在 WhaleLife 添加 Qwen/Qwen3-Omni-30B-A3B-Instruct 对话模型。请求失败时会提示重发。</small></div></div>
+    <div class="field"><label for="sttModel">语音转写模型</label><div><select id="sttModel" name="sttModel" aria-describedby="stt-help">
+    <option value="">关闭语音转写</option>${speechModels.map(m => '<option value="'+escape(m.id)+'"'+(m.id===c.sttModel?' selected':'')+'>'+escape(m.name)+'</option>').join('')}</select>
+    <small id="stt-help">将私聊留言或频道发言转成文字。STT 服务需支持 OpenAI 兼容接口，留言使用 Ogg Opus，通话使用 WAV。</small></div></div>
+    <div class="field"><label for="ttsModel">语音回复模型</label><div><select id="ttsModel" name="ttsModel" aria-describedby="tts-help">
+    <option value="">关闭（文字回复）</option>${ttsModels.map(m => '<option value="'+escape(m.id)+'"'+(m.id===c.ttsModel?' selected':'')+'>'+escape(m.name)+'</option>').join('')}</select>
+    <small id="tts-help">私聊中，以语音留言开头的一轮会收到 MP3，合成失败时回文字。频道通话会播放合成的回复。</small></div></div>
+    <div class="field"><label for="ttsVoice">回复音色 ID</label><div><input id="ttsVoice" name="ttsVoice" maxlength="256" value="${escape(c.ttsVoice || '')}">
+    <small>填写服务商提供的音色 ID，或留空沿用模型参数里的 voice。</small></div></div>
+    </div>
+    <div class="card"><h3>频道通话</h3>
+    <p class="help">通话发起人 · <span id="call-owner">${escape(c.owner || '尚未设置')}</span>　<a href="#dm">去私聊设置修改</a></p>
+    <div class="field"><label for="callChannel">语音频道 ID</label><div><textarea id="callChannel" name="callChannel" rows="3" spellcheck="false" aria-describedby="call-help call-channel-error">${escape(c.callChannel)}</textarea>
+    <small id="call-channel-error" role="status"></small>
+    <small id="call-help">每行一个频道 ID，也可以用逗号分隔。留空关闭通话。进入其中一个频道后，在同一服务器的文字频道使用 /鲸鲸 加入，使用 /鲸鲸 离开 即可挂断。只有允许私信的用户可操作。</small></div></div>
     <div class="field"><label for="callGuest">通话好友 ID（最多 4 位）</label><div><textarea id="callGuest" name="callGuest" rows="4" aria-describedby="guest-help">${escape(c.callGuest || '')}</textarea>
     <small id="guest-help">每行填一位好友的 Discord 用户 ID。告诉到场的好友语音会交给模型处理。你和 1 至 4 位好友到场后，/鲸鲸 加入 会按在场成员开启组队通话。五人满组时请给鲸鲸留第六个频道位置。留空仅可一对一通话。</small></div></div>
+    </div><details class="card call-interaction"><summary>通话互动</summary>
     <label class="check"><input name="callOnName" type="checkbox" aria-describedby="wake-help" ${c.callOnName ? 'checked' : ''}>多人通话时，叫到她的名字才回应</label>
     <p class="help" id="wake-help">默认使用所选聊天人格的名字。把名字放在句首，例如「鱼宝，你觉得呢？」。她答完后，刚才提问的人可在 15 秒内直接追问。朋友互聊时仍会经过语音模型。一对一时照常回应。</p>
     <div class="field"><label for="callAliases">也可以这样叫她</label><div><textarea id="callAliases" name="callAliases" rows="2" aria-describedby="alias-help">${escape(c.callAliases || '')}</textarea>
     <small id="alias-help">可选，每行一个昵称。播报中叫她的名字或昵称说「等一下」或「我先说两句」即可喊停。人格没有名字时，请至少填一个。</small></div></div>
     <label class="check"><input name="finishReplyOnJoin" type="checkbox" aria-describedby="playback-help" ${c.finishReplyOnJoin ? 'checked' : ''}>让新加入的好友听完当前回复</label>
     <p class="help" id="playback-help">默认在好友加入时停止当前播报。勾选后，新进房的好友也会听到上一段对话的回复结尾。好友离开时，鲸鲸会对留在房里的人说完。</p>
-    </div></section>
+    </details></section>
     <section id="vision">${heading('vision')}<div class="card">
     <div class="image-report"><strong>最近一条图片消息</strong>
     <p class="help" id="report-empty" ${imageReport ? 'hidden' : ''}>本次连接还没有处理图片。</p>
@@ -284,7 +294,7 @@ export function setupPage(ctx, api) {
         callAliases:(f.callAliases ?? api.state().config.callAliases ?? '').trim(),
         finishReplyOnJoin:f.callGuest === undefined ? Boolean(api.state().config.finishReplyOnJoin) : f.finishReplyOnJoin === 'on',
         callGuest:(f.callGuest ?? api.state().config.callGuest ?? '').trim(),
-        callChannel:(f.callChannel ?? api.state().config.callChannel ?? '').trim(),
+        callChannel:voiceChannelIds(f.callChannel ?? api.state().config.callChannel).join('\n'),
         ttsModel:f.ttsModel ?? api.state().config.ttsModel ?? '', ttsVoice:(f.ttsVoice ?? api.state().config.ttsVoice ?? '').trim(),
         voiceMode:f.voiceMode ?? api.state().config.voiceMode ?? 'stt', listeningModel:f.listeningModel ?? api.state().config.listeningModel ?? '',
         sttModel: f.sttModel ?? api.state().config.sttModel ?? '', imageModel: f.imageModel || '',
@@ -296,7 +306,7 @@ export function setupPage(ctx, api) {
         replyIntent: f.replyIntent === 'on', inheritThreads: f.inheritThreads === 'on',
         owner: (f.owner || '').trim(), channels: [...new Set((f.channels || '').trim().split(/[\s,，]+/).filter(Boolean))],
         token: (f.token || '').trim() });
-      const location = base + '/settings?saved=1' + (['connection','access','dm','guild','vision','image-limits'].includes(f.section) ? '#' + f.section : '');
+      const location = base + '/settings?saved=1' + (['connection','access','dm','guild','voice','vision','image-limits'].includes(f.section) ? '#' + f.section : '');
       if (req.headers.accept === 'application/json') return json(res,{location});
       res.writeHead(303, { Location:location, 'Cache-Control': 'no-store' }); res.end();
     } catch (error) {

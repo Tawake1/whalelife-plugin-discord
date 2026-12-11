@@ -70,7 +70,7 @@ export async function handleCommand(event, { rest, commandId, voiceCommandId, ca
       const option = event.data.options?.[0];
       if (event.data.options?.length !== 1 || option?.type !== ApplicationCommandOptionType.Subcommand ||
           !voiceCommand.options.some(item => item.name === option.name)) return '请选择 /鲸鲸 加入 或 /鲸鲸 离开。';
-      if (!calls) return '请先在 WhaleLife 的「消息接收 → 群聊」中设置语音通话频道。';
+      if (!calls) return '请先在 WhaleLife 的「语音 → 频道通话」中设置语音频道。';
       const nickname = event.member.nick || event.member.user.global_name || event.member.user.username;
       return calls.serverControl({sender,messageId:event.id,senderProfile:{nickname}},event.guild_id,option.name);
     }

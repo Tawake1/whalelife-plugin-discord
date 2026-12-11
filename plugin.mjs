@@ -10,6 +10,7 @@ import { attachmentHint, describePictures, hostImageLimitMiB, imageAttachments, 
 import { expiredImage, scheduleReceiptCleanup } from './receipts.mjs';
 import { incomingTurns, defaultQuietMs, minQuietMs, maxQuietMs } from './incoming-turns.mjs';
 import { acceptsVoice, listeningConnection, synthesisConnection, synthesizeReply, speechConnection, readVoice, VoiceNotice } from './voice.mjs';
+import { voiceChannelIds } from './voice-channels.mjs';
 import { callAliases } from './call-address.mjs';
 import { callGuestIds, createCalls } from './calls.mjs';
 import { bubbleDefaults, validateBubbles } from './bubbles.mjs';
@@ -28,9 +29,12 @@ export function validate(config) {
   validateBubbles(config.bubbles);
   callAliases(config.callAliases);
   callGuestIds(config.callGuest,config.owner);
-  if (config.callChannel && (!snowflake(config.callChannel) || !config.owner || !config.ttsModel ||
-      !(config.voiceMode === 'direct' ? config.listeningModel : config.sttModel)))
-    throw Error('启用语音通话需要有效的语音频道 ID、私信用户、语音输入模型及 TTS 模型。');
+  if (voiceChannelIds(config.callChannel).length) {
+    if (!config.owner) throw Error('请在「消息接收 → 私聊」填写允许私信的用户 ID，作为通话发起人。');
+    if (config.voiceMode === 'direct' ? !config.listeningModel : !config.sttModel)
+      throw Error(config.voiceMode === 'direct' ? '请在「语音 → 听与说」选择原声直听模型。' : '请在「语音 → 听与说」选择语音转写模型。');
+    if (!config.ttsModel) throw Error('请在「语音 → 听与说」选择语音回复模型（TTS）。');
+  }
   for (const value of [config.ttsModel, config.ttsVoice])
     if (value !== undefined && (typeof value !== 'string' || value.length > 256 || /[\x00-\x1f]/.test(value))) throw Error('请检查语音合成模型和音色。');
   if (!['stt','direct'].includes(config.voiceMode ?? 'stt')) throw Error('请选择有效的语音输入方式。');
@@ -117,7 +121,7 @@ export async function startPlugin(ctx, makeClient, downloadImage = fetch, callDr
       if (!signal.aborted) ctx.logger.warn('Discord 来信处理未完成');
     });
     const current = config;
-    const calls = current.callChannel && createCalls({ctx,client,config:current,signal,driver:callDriver,
+    const calls = voiceChannelIds(current.callChannel).length > 0 && createCalls({ctx,client,config:current,signal,driver:callDriver,
       receive:(input,options)=>{
         if (run.handle.supportsSenderProfile !== true) delete input.senderProfile;
         return run.handle.receive(input,options);
@@ -433,7 +437,7 @@ export async function startPlugin(ctx, makeClient, downloadImage = fetch, callDr
         throw Error('请选择已启用、支持图像输入的对话模型。');
       const persona = ctx.personas.list().find(p => p.id === next.persona);
       if (next.callOnName && !persona?.name?.trim() && !callAliases(next.callAliases).length)
-        throw Error('当前人格缺少名字，请先在「消息接收 → 群聊」填写通话昵称。');
+        throw Error('当前人格缺少名字，请先在「语音 → 通话互动」填写通话昵称。');
       if (!persona) throw Error('请选择已存在的人格。');
       // Timing changes take effect on new arrivals without cancelling an in-flight message.
       const policyKeys = ['dmQuietMs','dmDebounce','channelMerge','bubbles'];

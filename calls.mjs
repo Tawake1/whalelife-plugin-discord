@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { ChannelType, Events, PermissionFlagsBits } from 'discord.js';
 import { hearAudio, synthesizeReply, VoiceNotice } from './voice.mjs';
 import { asksToStop, callAliases, createCallContext, directlyAddressed, isFollowUp } from './call-address.mjs';
+import { voiceChannelIds } from './voice-channels.mjs';
 import { snowflake } from './transport.mjs';
 
 export function callGuestIds(value = '', owner) {
@@ -34,6 +35,7 @@ export function createCalls({ctx, client, config, signal, receive, notify, drive
     const name = ctx.personas.list().find(p => p.id === config.persona)?.name?.trim();
     return name ? [name, ...aliases] : aliases;
   }
+  const roomIds = voiceChannelIds(config.callChannel);
   const allowedGuests = callGuestIds(config.callGuest,config.owner);
   function rosterFor(channel) {
     const states = channel.guild.voiceStates.cache;
@@ -190,13 +192,22 @@ export function createCalls({ctx, client, config, signal, receive, notify, drive
   async function start(input,group,serverRoom) {
     if (active) return serverRoom ? '通话正在连接或已接通。使用 /鲸鲸 离开 可结束。' : '通话正在连接或已接通。发「鲸鲸挂断」可结束。';
     const controller = new AbortController();
-    const call = {controller,queue:[],signal:controller.signal,callerId:input.sender,callerNickname:input.senderProfile?.nickname};
+    const call = {controller,guildId:serverRoom?.guild.id,queue:[],signal:controller.signal,callerId:input.sender,callerNickname:input.senderProfile?.nickname};
     active = call;
     try {
-      const channel = serverRoom ?? await client.channels.fetch(config.callChannel);
+      let roomId = roomIds[0];
+      if (!serverRoom && roomIds.length > 1) {
+        const matches = [...client.guilds.cache.values()].map(guild => guild.voiceStates.cache.get(input.sender)?.channelId)
+          .filter(id => roomIds.includes(id));
+        if (matches.length !== 1)
+          throw new VoiceNotice('请进入已设置的语音频道，再在同一服务器使用 /鲸鲸 加入。');
+        roomId = matches[0];
+      }
+      const channel = serverRoom ?? await client.channels.fetch(roomId);
       call.signal.throwIfAborted();
       if (channel?.type !== ChannelType.GuildVoice || !channel.guild.available)
         throw new VoiceNotice('请在设置中填写可用的普通服务器语音频道 ID。');
+      call.guildId = channel.guild.id;
       const roster = rosterFor(channel);
       if (group && !serverRoom && !allowedGuests.length)
         throw new VoiceNotice('请先在设置中填写至少一位好友的 Discord 用户 ID。');
@@ -232,11 +243,17 @@ export function createCalls({ctx, client, config, signal, receive, notify, drive
   return {
     disconnect() { end(active,'语音通话已断开。'); },
     serverControl(input,guildId,action) {
-      const room = client.guilds.cache.get(guildId)?.channels.cache.get(config.callChannel);
-      if (!room || room.guild.id !== guildId) return '请在设置的语音房所属服务器使用这个命令。';
-      if (action === '离开') return this.control(input,'鲸鲸挂断');
-      if (room.guild.voiceStates.cache.get(input.sender)?.channelId !== room.id)
-        return '请先进入 <#'+room.id+'>，然后再用 /鲸鲸 加入。';
+      const guild = client.guilds.cache.get(guildId);
+      const allowed = roomIds.filter(id => guild?.channels.cache.has(id));
+      if (!allowed.length) return '请在设置的语音房所属服务器使用这个命令。';
+      if (action === '离开') {
+        if (active && active.guildId !== guildId) return '当前服务器没有进行中的语音通话。';
+        return this.control(input,'鲸鲸挂断');
+      }
+      const roomId = guild.voiceStates.cache.get(input.sender)?.channelId;
+      if (!allowed.includes(roomId))
+        return '请先进入 '+allowed.map(id => '<#'+id+'>').join(' 或 ')+'，然后再用 /鲸鲸 加入。';
+      const room = guild.channels.cache.get(roomId);
       const solo = roomMatches(room,new Set([input.sender]),client.user.id);
       return this.control(input,solo ? '鲸鲸通话' : '鲸鲸组队通话',room);
     },

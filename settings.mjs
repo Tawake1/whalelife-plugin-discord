@@ -4,6 +4,7 @@
 import { defaultImageLimitMiB, hostImageLimitMiB, imageLimitFor, maxImageLimitMiB } from './images.mjs';
 
 import { bubbleDefaults, replyBubbles, validateBubbles } from './bubbles.mjs';
+import { VoiceNotice } from './voice.mjs';
 import { voiceChannelIds } from './voice-channels.mjs';
 import { appearanceScript, scriptHash, themeStyles } from './settings-theme.mjs';
 
@@ -42,7 +43,7 @@ function hidden(name, value) {
 }
 function page(res, content, status = 200, detail = true, start = 'connection') {
   res.writeHead(status, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store',
-    'Content-Security-Policy': `default-src 'none'; script-src 'sha256-${scriptHash}'; style-src 'unsafe-inline'; connect-src 'self'; form-action 'self'; base-uri 'none'` });
+    'Content-Security-Policy': `default-src 'none'; script-src 'sha256-${scriptHash}'; style-src 'unsafe-inline'; connect-src 'self'; media-src blob:; form-action 'self'; base-uri 'none'` });
   res.end(`<!DOCTYPE html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Discord 设置</title><script>${appearanceScript}</script><style>
 * { box-sizing:border-box }
@@ -106,6 +107,8 @@ code { font-family:"IBM Plex Mono",ui-monospace,monospace; overflow-wrap:anywher
 ${themeStyles}
 .summary .reconnect { font-size:.85rem; min-height:2rem; margin-top:.3rem; padding:.2rem .55rem }
 .summary .diagnostic { font-weight:400; line-height:1.35; margin-top:.3rem }
+#room-names { white-space:pre-line; font-size:.9rem; margin-block:.35rem }
+#sample-player { max-width:100%; margin-top:.5rem }
 .field[hidden] { display:none }
 #call-channel-error:not(:empty) { color:#ffb4ab }
 .call-interaction summary { cursor:pointer; font-weight:700 }
@@ -227,10 +230,14 @@ export function setupPage(ctx, api) {
     <small id="tts-help">私聊中，以语音留言开头的一轮会收到 MP3，合成失败时回文字。频道通话会播放合成的回复。</small></div></div>
     <div class="field"><label for="ttsVoice">回复音色 ID</label><div><input id="ttsVoice" name="ttsVoice" maxlength="256" value="${escape(c.ttsVoice || '')}">
     <small>填写服务商提供的音色 ID，或留空沿用模型参数里的 voice。</small></div></div>
+    <div class="actions"><button type="button" id="voice-sample" data-url="${base}/voice-sample" disabled>试听音色</button>
+    <small id="sample-status" role="status">使用当前模型和音色朗读一句问候。</small></div>
+    <audio id="sample-player" controls hidden aria-label="音色试听"></audio>
     </div>
     <div class="card"><h3>频道通话</h3>
     <p class="help">通话发起人 · <span id="call-owner">${escape(c.owner || '尚未设置')}</span>　<a href="#dm">去私聊设置修改</a></p>
-    <div class="field"><label for="callChannel">语音频道 ID</label><div><textarea id="callChannel" name="callChannel" rows="3" spellcheck="false" aria-describedby="call-help call-channel-error">${escape(c.callChannel)}</textarea>
+    <div class="field"><label for="callChannel">语音频道 ID</label><div><textarea id="callChannel" name="callChannel" rows="3" spellcheck="false" aria-describedby="call-help call-channel-error room-names">${escape(c.callChannel)}</textarea>
+    <div id="room-names" data-url="${base}/voice-rooms" role="status"></div>
     <small id="call-channel-error" role="status"></small>
     <small id="call-help">每行一个频道 ID，也可以用逗号分隔。留空关闭通话。进入其中一个频道后，在同一服务器的文字频道使用 /鲸鲸 加入，使用 /鲸鲸 离开 即可挂断。只有允许私信的用户可操作。</small></div></div>
     <div class="field"><label for="callGuest">通话好友 ID（最多 4 位）</label><div><textarea id="callGuest" name="callGuest" rows="4" aria-describedby="guest-help">${escape(c.callGuest || '')}</textarea>
@@ -276,6 +283,26 @@ export function setupPage(ctx, api) {
     } catch (error) {
       if (req.headers.accept === 'application/json') return json(res, {error:error.message}, 409);
       page(res, '<h1>重新连接失败</h1><p>' + escape(error.message) + '</p>' + back, 409); }
+  });
+  ctx.web.api(base + '/voice-rooms', async (req,res) => {
+    try { const f = await fields(req); json(res,api.voiceRooms(f.rooms)); }
+    catch (error) { json(res,{error:error.message},400); }
+  });
+  ctx.web.api(base + '/voice-sample', async (req,res) => {
+    if (req.method !== 'POST' || req.headers['x-discord-preview'] !== '1')
+      return json(res,{error:'请使用语音设置页的试听按钮。'},400);
+    const controller = new AbortController();
+    const cancel = () => controller.abort();
+    res.once('close',cancel);
+    try {
+      const f = await fields(req);
+      const audio = await api.sampleVoice(f.model,(f.voice || '').trim(),controller.signal);
+      res.writeHead(200,{'Content-Type':audio.contentType,'Cache-Control':'no-store'});
+      res.end(audio.data);
+    } catch (error) {
+      if (!controller.signal.aborted) json(res,{error:error.name === 'TimeoutError' ? '语音合成超时，请重试。' :
+        error instanceof VoiceNotice ? error.message : '试听失败，请检查语音模型服务后重试。'},400);
+    } finally { res.off('close',cancel); }
   });
   ctx.web.api(base + '/bubble-preview', async (req,res) => {
     try {

@@ -143,6 +143,7 @@ test('独立宿主进程：配置、网页续聊、频道/讨论串隔离、多�
     ...(form && { method: 'POST', body: new URLSearchParams(form) }) });
   await open(); // Load the unmodified production entry first, with networking disabled by default.
   assert.equal((await fetch(url + settings)).status, 401);
+  assert.deepEqual(await (await request('/plugins/discord/voice-rooms',{rooms:channel})).json(),{online:false,rooms:[]});
   const freshSettings = await (await request(settings)).text();
   assert.match(freshSettings, /连接已关闭/);
   assert.match(freshSettings, /name="dmDebounce" type="checkbox" checked/);
@@ -160,7 +161,7 @@ test('独立宿主进程：配置、网页续聊、频道/讨论串隔离、多�
       const roomId = '100000000000001234';
       const states = new Map([['${owner}',{id:'${owner}',channelId:roomId}]]);
       const members = new Map();
-      const guild = {id:'${server}',available:true,voiceStates:{cache:states},members:{cache:members}};
+      const guild = {id:'${server}',name:'测试服务器',available:true,voiceStates:{cache:states},members:{cache:members}};
       const joined = [], played = [];
       const sent = [], commandReplies = [], typing = [];
       ctx.provide('discord-test', { emit(packet) { client.emit('raw', packet); }, speak(id){onSpeaker?.(id);},
@@ -180,7 +181,8 @@ test('独立宿主进程：配置、网页续聊、频道/讨论串隔离、多�
         client.login = async () => client.emit('raw', { t:'READY', d:{ user:{ bot:true, id:'${bot}' } } });
         client.destroy = async () => {};
         let firstLookup = true;
-        client.channels = {cache:new Map(), async fetch(id) {
+        client.channels = {cache:new Map([[roomId,{type:2,name:'语音大厅',guild}],
+          ['${channel}',{type:0,name:'闲聊',guild,isTextBased:()=>true}]]), async fetch(id) {
           if(id===roomId) return {id,type:2,guild,permissionsFor:()=>({has:()=>true})};
           if (firstLookup) { firstLookup = false; await new Promise(resolve => setTimeout(resolve,100)); }
           return {id, guildId:'${server}',parentId:'${channel}',isThread:()=>id==='${thread}'}; }};
@@ -718,6 +720,26 @@ test('独立宿主进程：配置、网页续聊、频道/讨论串隔离、多�
   assert.equal(synthesisRequests.length,4);
 
   const room='100000000000001234';
+  const roomInfo = await (await request('/plugins/discord/voice-rooms',{rooms:[room,channel,friend].join(',')})).json();
+  assert.deepEqual(roomInfo,{online:true,rooms:[
+    {id:room,kind:'voice',server:'测试服务器',name:'语音大厅'},
+    {id:channel,kind:'text',server:'测试服务器',name:'闲聊'},{id:friend,kind:'unknown'}]});
+  const sampleUrl = url+'/plugins/discord/voice-sample';
+  const previewTts = (model,voice) => fetch(sampleUrl,{method:'POST',headers:{Cookie:cookie,'X-Discord-Preview':'1'},
+    body:new URLSearchParams({model,voice})});
+  const beforePreview = await revision();
+  assert.equal((await request('/plugins/discord/voice-sample',{model:'synth'})).status,400);
+  assert.equal((await previewTts('speech','')).status,400);
+  const sample = await previewTts('synth','试听音色');
+  assert.equal(sample.status,200);
+  assert.equal(sample.headers.get('content-type'),'audio/mpeg');
+  assert.deepEqual(Buffer.from(await sample.arrayBuffer()),mp3);
+  assert.equal(synthesisRequests.length,5);
+  assert.equal(synthesisRequests.at(-1).body.voice,'试听音色');
+  assert.equal(await revision(),beforePreview);
+  synthesisStatus = 503;
+  assert.match((await (await previewTts('synth','')).json()).error,/HTTP 503/);
+  synthesisStatus = 200;
   const roomSettings = {...policy,voiceMode:'stt',sttModel:'speech',ttsModel:'synth',callChannel:room};
   assert.equal((await request('/plugins/discord/save',{...roomSettings,ttsModel:'',revision:await revision()})).status,400);
   assert.equal((await request('/plugins/discord/save',{...roomSettings,revision:await revision()})).status,303);

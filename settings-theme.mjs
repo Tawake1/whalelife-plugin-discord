@@ -90,6 +90,96 @@ function setupVoiceSettings() {
   update();
 }
 
+function previewRoomNames() {
+  const input = document.getElementById('callChannel');
+  if (!input) return;
+  const output = document.getElementById('room-names');
+  let timer, pending;
+  function refresh(clear = false) {
+    clearTimeout(timer);
+    pending?.abort();
+    if (clear) output.textContent = '';
+    if (!input.value.trim() || !input.validity.valid || document.hidden || input.closest('.inactive')) return;
+    const request = new AbortController();
+    pending = request;
+    timer = setTimeout(async () => {
+      try {
+        const response = await fetch(output.dataset.url,{method:'POST',body:new URLSearchParams({rooms:input.value}),
+          signal:AbortSignal.any([request.signal,AbortSignal.timeout(6000)])});
+        if (!response.ok) throw Error();
+        const result = await response.json();
+        if (request.signal.aborted) return;
+        const text = result.online ? result.rooms.map(room => {
+          if (room.kind === 'unknown') return room.id+' · Bot 暂时无法确认这个频道。';
+          const label = room.id+' · '+room.server+' / '+room.name;
+          if (room.kind === 'text') return label+'（这是文字频道，请选择语音频道）';
+          return room.kind === 'voice' ? label : label+'（请选择普通语音频道）';
+        }).join('\n') : 'Bot 离线，连接后会显示频道名称。';
+        if (output.textContent !== text) output.textContent = text;
+      } catch {
+        if (!request.signal.aborted) output.textContent = '暂时无法核对频道名称。';
+      }
+    },clear ? 300 : 0);
+  }
+  input.addEventListener('input',() => refresh(true));
+  document.addEventListener('discord-status',() => refresh());
+  new MutationObserver(() => refresh()).observe(document.getElementById('voice'),{attributes:true,attributeFilter:['class']});
+  window.addEventListener('pagehide',() => { clearTimeout(timer); pending?.abort(); });
+  refresh();
+}
+
+function previewVoice() {
+  const button = document.getElementById('voice-sample');
+  if (!button) return;
+  const {ttsModel,ttsVoice} = button.form.elements;
+  const player = document.getElementById('sample-player');
+  const status = document.getElementById('sample-status');
+  let pending, source;
+  function reset() {
+    pending?.abort();
+    pending = undefined;
+    if (source) {
+      player.pause();
+      player.removeAttribute('src');
+      player.load();
+      URL.revokeObjectURL(source);
+      source = undefined;
+    }
+    player.hidden = true;
+    button.disabled = !ttsModel.value;
+    status.textContent = ttsModel.value ? '点试听，用当前音色朗读一句问候。' : '选好语音回复模型后即可试听。';
+  }
+  button.addEventListener('click',async () => {
+    if (pending || !ttsModel.value) return;
+    reset();
+    const request = new AbortController();
+    pending = request;
+    button.disabled = true;
+    status.textContent = '正在合成试听…';
+    try {
+      const response = await fetch(button.dataset.url,{method:'POST',headers:{'X-Discord-Preview':'1'},
+        body:new URLSearchParams({model:ttsModel.value,voice:ttsVoice.value}),signal:request.signal});
+      if (!response.ok) throw Error((await response.json()).error || '试听失败，请重试。');
+      const audio = await response.blob();
+      if (request.signal.aborted) return;
+      source = URL.createObjectURL(audio);
+      player.src = source;
+      player.hidden = false;
+      status.textContent = '可以用播放器重复试听。';
+      try { await player.play(); }
+      catch { if (!request.signal.aborted) status.textContent = '请点播放器试听。'; }
+    } catch (error) {
+      if (!request.signal.aborted) status.textContent = error.message || '试听失败，请重试。';
+    } finally {
+      if (pending === request) { pending = undefined; button.disabled = !ttsModel.value; }
+    }
+  });
+  ttsVoice.addEventListener('input',reset);
+  ttsModel.addEventListener('change',reset);
+  window.addEventListener('pagehide',reset);
+  reset();
+}
+
 function watchSettingsEdits() {
   const form = document.getElementById('discord-settings-form');
   if (!form) return;
@@ -191,6 +281,7 @@ function watchConnection() {
       if (el.textContent !== value) el.textContent = value;
     }
     button.disabled = !state.enabled || posting;
+    document.dispatchEvent(new Event('discord-status'));
   }
 
   function message(text) {
@@ -318,7 +409,7 @@ function previewBubbles() {
   });
 }
 
-export const appearanceScript = voiceChannelIds.toString() + ';document.addEventListener("DOMContentLoaded",' + setupVoiceSettings.toString() + ');document.addEventListener("DOMContentLoaded",' + setupNavigation.toString() + ');document.addEventListener("DOMContentLoaded",' + watchConnection.toString() + ');document.addEventListener("DOMContentLoaded",' + previewQuietTime.toString() + ');document.addEventListener("DOMContentLoaded",' + previewBubbles.toString() + ');document.addEventListener("DOMContentLoaded",' + watchSettingsEdits.toString() + ');';
+export const appearanceScript = voiceChannelIds.toString() + ';document.addEventListener("DOMContentLoaded",' + setupVoiceSettings.toString() + ');document.addEventListener("DOMContentLoaded",' + setupNavigation.toString() + ');document.addEventListener("DOMContentLoaded",' + previewRoomNames.toString() + ');document.addEventListener("DOMContentLoaded",' + previewVoice.toString() + ');document.addEventListener("DOMContentLoaded",' + watchConnection.toString() + ');document.addEventListener("DOMContentLoaded",' + previewQuietTime.toString() + ');document.addEventListener("DOMContentLoaded",' + previewBubbles.toString() + ');document.addEventListener("DOMContentLoaded",' + watchSettingsEdits.toString() + ');';
 export const scriptHash = createHash('sha256').update(appearanceScript).digest('base64');
 
 export const themeStyles = `

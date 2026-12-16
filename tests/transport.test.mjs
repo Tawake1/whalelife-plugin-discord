@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { deliver, incoming, splitText } from '../transport.mjs';
+import { deliver, incoming, resolveReply, splitText } from '../transport.mjs';
 import { validate } from '../plugin.mjs';
 
 const bot = '100000000000000001', owner = '100000000000000002', room = '100000000000000003';
@@ -131,4 +131,79 @@ test('音频被 Discord 明确拒绝才改发文字，发送结果未知时停�
       assert.equal(sent.length,1);
     }
   }
+});
+
+test('最近回复最多五次，并发发送各自更新，临时消息和错误原文不外泄', async () => {
+  const history = [];
+  const msg = {account:bot, peer:'guild:'+server+':'+room, text:'不能出现在状态里', deliveryId:'d'};
+  const send = (post, extra={}) => deliver({post},{...msg,...extra},config,bot,signal,null,null,{history});
+  const ok = () => ({id:mid,channel_id:room});
+  for (let i=0; i<5; i++) await send(ok);
+  const oldest = history.at(-1);
+  const gate = Promise.withResolvers();
+  const slow = send(() => gate.promise, {text:'鲸'.repeat(4300)});
+  await assert.rejects(send(async () => { throw Object.assign(Error('私密错误'),{status:403,code:50013}); }), /未确认/);
+  await send(ok, {transient:true});
+  assert.equal(history.length,5);
+  assert.ok(!history.includes(oldest));
+  assert.deepEqual(history[0],{at:history[0].at,scope:'guild',format:'text',state:'failed',confirmed:0,total:1,http:403,code:50013});
+  assert.equal(history[1].state,'sending');
+  gate.resolve(ok());
+  await slow;
+  assert.deepEqual(history[1],{at:history[1].at,scope:'guild',format:'text',state:'sent',confirmed:3,total:3});
+  assert.doesNotMatch(JSON.stringify(history),/鲸|不能出现|私密错误|10000000000000000/);
+  await assert.rejects(send(async () => { throw Object.assign(Error('创建私信失败'),{status:403,code:50007}); },{peer:'dm:'+owner}));
+  assert.deepEqual(history[0],{at:history[0].at,scope:'dm',format:'text',state:'failed',confirmed:0,total:0,http:403,code:50007});
+});
+
+test('语音、拒绝后改发文字和未确认的语音在排查页分别标记',async () => {
+  for (const status of [0,413,502]) {
+    const history = [];
+    const msg = {account:bot,peer:'dm:'+owner,text:'鲸'.repeat(2400),deliveryId:'voice-test'};
+    const rest = {async post(path,options) {
+      if (path === '/users/@me/channels') return {type:1,id:room,recipients:[{id:owner}]};
+      if (status && options.files) throw Object.assign(Error(),{status});
+      return {id:mid,channel_id:room};
+    }};
+    const result = deliver(rest,msg,config,bot,signal,null,async()=>({name:'reply.mp3'}),{history});
+    if (status === 502) await assert.rejects(result,/未确认语音/);
+    else await result;
+    const row = history[0];
+    assert.equal(row.format,status === 413 ? 'fallback' : 'audio');
+    assert.equal(row.state,status === 502 ? 'uncertain' : 'sent');
+    assert.equal(row.confirmed,status === 502 ? 0 : status === 413 ? 2 : 1);
+    assert.equal(row.http,status === 502 ? 502 : undefined);
+  }
+});
+
+test('只补查同位置缺失的一层回复，不读取已删除、转发或跨频道原文',async()=>{
+  const missing={...reply,referenced_message:undefined};
+  const paths=[];
+  const rest={get:async path=>{paths.push(path);return original;}};
+  const resolved=await resolveReply(missing,bot,rest,signal);
+  assert.match(incoming(resolved,bot,config).text,/原句：天快亮了/);
+  for(const invalid of [reply,{...missing,referenced_message:null}, ...[
+    {channel_id:undefined},{channel_id:other},{guild_id:other},{type:1},{message_id:mid},{message_id:'bad'}
+  ].map(change=>({...missing,message_reference:{...reference,...change}}))]) {
+    assert.equal(await resolveReply(invalid,bot,rest,signal),invalid);
+  }
+  assert.deepEqual(paths,['/channels/'+room+'/messages/'+other]);
+  for(const get of [async()=>{throw Error('forbidden');},async()=>({...original,channel_id:other}),
+    async()=>({...original,id:mid}),async()=>({...original,guild_id:other})])
+    assert.equal(await resolveReply(missing,bot,{get},signal),missing);
+  await assert.rejects(resolveReply(missing,bot,rest,AbortSignal.abort()),{name:'AbortError'});
+});
+
+test('引用保留作者、时间、附件说明和贴纸，不把地址、嵌套引用或旧命令当成本轮消息',()=>{
+  const quoted={...original,content:'<a:hello:'+mid+'>',timestamp:'2025-04-02T14:22:00Z',
+    attachments:[{content_type:'image/png',description:'蓝色的猫',url:'secret-url'}],
+    sticker_items:[{id:other,name:'晚安'}],referenced_message:{content:'secret-nested'}};
+  const text=incoming({...reply,referenced_message:quoted},bot,{...config,customEmojis:true}).text;
+  assert.match(text,/2025-04-02.*:hello:.*晚安.*蓝色的猫/);
+  assert.doesNotMatch(text,/secret/);
+  assert.match(text,/【当前发言】你好$/);
+  const packet={...dm,content:'',sticker_items:[{id:other,format_type:3,name:'挥手'}]};
+  assert.match(incoming(packet,bot,config).text,/挥手/);
+  assert.equal(incoming(packet,bot,{...config,stickers:false}),undefined);
+  assert.equal(incoming({...packet,guild_id:server},bot,config),undefined);
 });

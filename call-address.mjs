@@ -79,8 +79,8 @@ export function createCallContext() {
     line.timer.unref();
     lines.push(line);
   }
-  function take(heard) {
-    const current = '【语音通话】' + heard;
+  function take(heard, prefix='【语音通话】') {
+    const current = prefix + heard;
     const background = lines.filter(line => line.at + lifetime > Date.now()).map(({speaker,id,text}) =>
       JSON.stringify({说话人:speaker,账号:id,原话:text}));
     clear();

@@ -51,7 +51,7 @@ test('独立宿主进程：配置、网页续聊、频道/讨论串隔离、多�
   const folder = join(root, 'plugins/discord');
   await mkdir(folder, { recursive: true });
   await mkdir(join(root, 'config'));
-  for (const name of ['plugin.yaml', 'package.json', 'index.ts', 'plugin.mjs', 'bubbles.mjs', 'incoming-turns.mjs', 'images.mjs', 'commands.mjs', 'vision.mjs', 'voice.mjs', 'voice-channels.mjs', 'call-address.mjs', 'calls.mjs', 'call-driver.mjs', 'call-media.mjs', 'receipts.mjs', 'transport.mjs', 'settings.mjs', 'settings-theme.mjs'])
+  for (const name of ['plugin.yaml', 'package.json', 'index.ts', 'plugin.mjs', 'autonomy.mjs', 'presence.mjs', 'social.mjs', 'guild-emoji.mjs', 'voice-activity.mjs', 'bubbles.mjs', 'incoming-turns.mjs', 'images.mjs', 'commands.mjs', 'vision.mjs', 'voice.mjs', 'voice-channels.mjs', 'call-address.mjs', 'call-dialogue.mjs', 'calls.mjs', 'call-driver.mjs', 'call-media.mjs', 'receipts.mjs', 'transport.mjs', 'settings.mjs', 'settings-theme.mjs'])
     await copyFile(join(source, name), join(folder, name));
   await cp(join(source, 'node_modules'), join(folder, 'node_modules'), { recursive: true });
   const config = JSON.parse(await readFile(join(host, 'config.example.json'), 'utf8'));
@@ -80,7 +80,7 @@ test('独立宿主进程：配置、网页续聊、频道/讨论串隔离、多�
       await delay(100);
       await holdSpeechResult;
       res.writeHead(speechStatus,{'Content-Type':'application/json'});
-      return res.end(JSON.stringify({text:spokenLine ?? (Buffer.from(await form.get('file').arrayBuffer()).toString() === 'RIFFguestWAVE' ? '好友想去看海' : '我说的是月亮')}));
+      return res.end(JSON.stringify({text:spokenLine ?? (Buffer.from(await form.get('file').arrayBuffer()).length === 44+16*640 ? '好友想去看海' : '我说的是月亮')}));
     }
     const json = JSON.parse(Buffer.concat(chunks));
     if (json.model === 'Qwen/Qwen3-Omni-30B-A3B-Instruct') {
@@ -109,6 +109,8 @@ test('独立宿主进程：配置、网页续聊、频道/讨论串隔离、多�
     model_bindings: { chat: 'chat' }
   });
   await writeFile(join(root, 'config/config.json'), JSON.stringify(config));
+  const judgments = [], socialTasks = [];
+  let decision = 'KEEP';
   let app, cookie, url, chatReply = '模拟回复';
   const calls = [], visionRequests = [], nativeCalls = [];
   const modelHttp = await import(pathToFileURL(join(host, 'core/model-http.ts')));
@@ -117,6 +119,19 @@ test('独立宿主进程：配置、网页续聊、频道/讨论串隔离、多�
     app = await boot(root);
     assert.equal(app.runtime.records.get('discord')?.status, 'active', app.runtime.records.get('discord')?.error);
     app.llm.chat = async input => {
+      const prompt=input.messages.map(m=>m.content).join('\n');
+      if (prompt.includes('获准的通话好友刚刚进出语音房')) {
+        socialTasks.push(prompt);
+        return {text:'{"action":"text","value":"模拟自主接话"}',toolCalls:[],usage:{}};
+      }
+      if (/这是获准参与的群聊|同一个人刚发了图片/.test(prompt)) {
+        socialTasks.push(prompt);
+        return {text:prompt.includes('这是获准参与的群聊') ? '{"action":"text","value":"模拟自主回复"}':'{"view":true}',toolCalls:[],usage:{}};
+      }
+      if (input.messages[0]?.content?.startsWith?.('你是语音房的轮流发言裁判')) {
+        judgments.push({model:input.model,data:JSON.parse(input.messages[1].content)});
+        return {text:await decision,toolCalls:[]};
+      }
       if (input.messages.some(message => Array.isArray(message.content))) {
         if (input.privateChannelImages && !input.model) {
           nativeCalls.push(input);
@@ -146,6 +161,7 @@ test('独立宿主进程：配置、网页续聊、频道/讨论串隔离、多�
   assert.deepEqual(await (await request('/plugins/discord/voice-rooms',{rooms:channel})).json(),{online:false,rooms:[]});
   const freshSettings = await (await request(settings)).text();
   assert.match(freshSettings, /连接已关闭/);
+  assert.match(freshSettings, /name="callVolume"[^>]+value="100"/);
   assert.match(freshSettings, /name="dmDebounce" type="checkbox" checked/);
   assert.match(freshSettings, /name="channelMerge" type="checkbox" checked/);
   assert.match(freshSettings, /name="dmQuietMs"[^>]+value="1500"/);
@@ -162,22 +178,36 @@ test('独立宿主进程：配置、网页续聊、频道/讨论串隔离、多�
       const states = new Map([['${owner}',{id:'${owner}',channelId:roomId}]]);
       const members = new Map();
       const guild = {id:'${server}',name:'测试服务器',available:true,voiceStates:{cache:states},members:{cache:members}};
-      const joined = [], played = [];
-      const sent = [], commandReplies = [], typing = [];
+      const joined = [], played = [], volumes = [], pauses = [];
+      let noise = false;
+      function speechSample(friend) {
+        const length = 320*(friend ? 16 : 14);
+        const audio = Buffer.alloc(44+length*2);
+        audio.write('RIFF'); audio.write('WAVE',8);
+        if (!noise) for(let i=0;i<length;i++) {
+          const t = i*Math.PI*2*168/16000;
+          audio.writeInt16LE(Math.round(Math.sin(i*Math.PI/length)*(2700*Math.sin(t)+1600*Math.sin(2*t)+1500*Math.sin(3*t))),44+2*i);
+        }
+        noise=false;
+        return audio;
+      }
+      const sent = [], commandReplies = [], typing = [], reactions = [];
       ctx.provide('discord-test', { emit(packet) { client.emit('raw', packet); }, speak(id){onSpeaker?.(id);},
-        played:()=>played, joined:()=>joined, holdAudio(){holdNext=true;}, finishAudio(){finishAudio?.();},
+        noise(id){noise=true; onSpeaker?.(id);}, played:()=>played, pauses:()=>pauses, volumes:()=>volumes, joined:()=>joined, holdAudio(){holdNext=true;}, finishAudio(){finishAudio?.();},
         playbackStatus:()=>({playing:Boolean(finishAudio),stopped}), nickname(name) {
           if (name === null) members.delete('${owner}');
           else members.set('${owner}',{nickname:name,user:{id:'${owner}',globalName:'测试显示名'}});
-        }, pairSpeak(){ onSpeaker?.('${owner}'); onSpeaker?.('${friend}'); }, visitor(id='${friend}',channelId=roomId) {
+        }, signals(next){Object.assign(states.get('${owner}'),next);}, pairSpeak(){ onSpeaker?.('${owner}'); onSpeaker?.('${friend}'); }, visitor(id='${friend}',channelId=roomId) {
           const next = {id,channelId,guild};
           members.set(id,{nickname:'港口月亮',user:{id}});
           const previous = states.get(id)?.channelId;
           states.set(next.id,next);
           client.emit('voiceStateUpdate',{channelId:previous,guild},next);
-        }, sent: () => sent, typing: () => typing, commandReplies: () => commandReplies });
+        }, sent: () => sent, reactions: () => reactions, typing: () => typing, commandReplies: () => commandReplies });
       await startPlugin(ctx, () => {
         client = new EventEmitter(); client.user={id:'${bot}'};
+        guild.emojis={cache:new Map([['${friend}',{name:'happyfish',id:'${friend}',available:true,animated:true}]])};
+        client.guilds={cache:new Map([['${server}',guild]])};
         client.login = async () => client.emit('raw', { t:'READY', d:{ user:{ bot:true, id:'${bot}' } } });
         client.destroy = async () => {};
         let firstLookup = true;
@@ -186,7 +216,11 @@ test('独立宿主进程：配置、网页续聊、频道/讨论串隔离、多�
           if(id===roomId) return {id,type:2,guild,permissionsFor:()=>({has:()=>true})};
           if (firstLookup) { firstLookup = false; await new Promise(resolve => setTimeout(resolve,100)); }
           return {id, guildId:'${server}',parentId:'${channel}',isThread:()=>id==='${thread}'}; }};
-        client.rest = { async get() { return []; },
+        client.rest = { async get(path) {
+            if (path==='/channels/${dmChannel}/messages/${friend}')
+              return {id:'${friend}',channel_id:'${dmChannel}',author:{id:'${bot}'},content:'补回的老消息'};
+            return [];
+          }, async put(path) { reactions.push(path); },
           async patch(path, {body}) { commandReplies.push(body.content); },
           async post(path, {body,files}) {
           if (path === '/applications/${bot}/commands') return {id:'${commandId}'};
@@ -202,8 +236,9 @@ test('独立宿主进程：配置、网页续聊、频道/讨论串隔离、多�
         : url.pathname.endsWith("large.png") ? new Response(Buffer.concat([Buffer.from("89504e470d0a1a0a","hex")], 5 * 1024 * 1024)) : url.pathname.endsWith(".gif") ? new Response("GIF89a") : new Response(Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/96kAAAAASUVORK5CYII=", "base64")), async()=>({connectRoom(room,group,signal){
         joined.push(room.id);
         signal.addEventListener('abort',()=>{onSpeaker=null;joined.push('left');});
-        return {ready:async()=>{},onSpeaker(fn){onSpeaker=fn;},capture:async id=>{if(id==='${owner}') await new Promise(resolve=>setTimeout(resolve,50)); return Buffer.from(id==='${friend}'?'RIFFguestWAVE':'RIFFtestWAVE');},
-          isPlaying:()=>Boolean(finishAudio),play:async (audio,delivery)=>{
+        return {ready:async()=>{},onSpeaker(fn){onSpeaker=fn;},capture:async (id,signal,pause)=>{pauses.push(pause);if(id==='${owner}') await new Promise(resolve=>setTimeout(resolve,50)); return speechSample(id==='${friend}');},
+          isPlaying:()=>Boolean(finishAudio),play:async (audio,delivery,volume)=>{
+            volumes.push(volume);
             played.push(audio.toString('base64'));
             if (!holdNext) return;
             holdNext=false;
@@ -313,10 +348,12 @@ test('独立宿主进程：配置、网页续聊、频道/讨论串隔离、多�
   const media = {type:0, channel_id:dmChannel, id:fresh(40), author:dm.author, content:'',
     attachments:[{id:imgId, content_type:'image/png', size:74, url:'https://cdn.discordapp.com/attachments/'+dmChannel+'/'+imgId+'/photo.png?ex=test'}]};
   media.attachments[0].size = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/96kAAAAASUVORK5CYII=', 'base64').length;
+  // Slow fixture I/O can trigger the regular 300 ms typing indicator on earlier replies.
+  const beforeImageTyping = (await service().typing()).length;
   const beforeImage = calls.length;
   await send(media);
   await until(async () => (await service().sent()).length === 3);
-  assert.deepEqual(await service().typing(), ['/channels/'+dmChannel+'/typing']);
+  assert.deepEqual((await service().typing()).slice(beforeImageTyping), ['/channels/'+dmChannel+'/typing']);
   assert.equal(calls.length, beforeImage);
   assert.deepEqual(visionRequests.map(call => call.max_tokens), [2000, 4000]);
   await Promise.all([send(media), send(media)]);
@@ -337,7 +374,7 @@ test('独立宿主进程：配置、网页续聊、频道/讨论串隔离、多�
   const reset = await request('/plugins/discord/binding', { ...binding, old:web, action:'independent' });
   assert.equal(reset.status, 200, await reset.text());
 
-  assert.deepEqual(await service().typing(), []);
+  const beforeHintsTyping = (await service().typing()).length;
   const file = attachments => ({...media, attachments});
   const gif = file([{...media.attachments[0],url:media.attachments[0].url.replace('photo.png','photo.gif'),content_type:'image/gif',size:6}]);
   const beforeHints = calls.length;
@@ -352,12 +389,21 @@ test('独立宿主进程：配置、网页续聊、频道/讨论串隔离、多�
   await send({...media, id:fresh(43)});
   await until(async () => (await service().sent()).length === 3);
   assert.match((await service().sent()).at(-1).body.content, /图片识别已关闭/);
-  await send({...media, id:fresh(44), content:'这段文字照常处理'});
+  // GIF inspection emits immediately. A disabled image alone must not trigger typing.
+  const dmTyping='/channels/'+dmChannel+'/typing';
+  assert.deepEqual((await service().typing()).slice(beforeHintsTyping),[dmTyping]);
+  // A caption is a regular text turn. Hold it past the 300 ms threshold deterministically.
+  const textGate=Promise.withResolvers();
+  blockNextChat=textGate.promise;
+  try {
+    await send({...media, id:fresh(44), content:'这段文字照常处理'});
+    await until(async () => (await service().typing()).length===beforeHintsTyping+2);
+  } finally { textGate.resolve(); }
   await until(async () => (await service().sent()).length === 5);
   assert.match(calls.at(-1), /这段文字照常处理/);
   assert.equal(calls.length, beforeHints + 1);
   assert.equal(visionRequests.length, 3);
-  assert.deepEqual(await service().typing(), ['/channels/'+dmChannel+'/typing']);
+  assert.deepEqual((await service().typing()).slice(beforeHintsTyping),[dmTyping,dmTyping]);
 
   const latest = await (await request(settings)).text();
   assert.equal((await request('/plugins/discord/save', {...save, revision:hidden(latest,'revision'),
@@ -607,10 +653,12 @@ test('独立宿主进程：配置、网页续聊、频道/讨论串隔离、多�
   assert.equal((await service().sent()).at(-1).body.message_reference.message_id,head.id);
 
   // Saving only the duration must not tear down a waiting DM or reset the client.
+  assert.equal((await request('/plugins/discord/save', {...policy, revision:await revision(), dmQuietMs:'2000'})).status,303);
+  const timingRevision = await revision();
   const beforeSave = (await service().sent()).length;
   chatBefore = calls.length;
   await send({...dm,id:fresh(114),content:'调时间之前'});
-  assert.equal((await request('/plugins/discord/save', {...policy, revision:await revision(), dmQuietMs:'120'})).status,303);
+  assert.equal((await request('/plugins/discord/save', {...policy, revision:timingRevision, dmQuietMs:'120'})).status,303);
   await send({...dm,id:fresh(115),content:'调时间之后'});
   await until(async () => (await service().sent()).length === beforeSave + 1);
   assert.equal(calls.length,chatBefore+1);
@@ -740,6 +788,10 @@ test('独立宿主进程：配置、网页续聊、频道/讨论串隔离、多�
   synthesisStatus = 503;
   assert.match((await (await previewTts('synth','')).json()).error,/HTTP 503/);
   synthesisStatus = 200;
+  assert.match(await (await request(settings)).text(),/value="balanced" selected>均衡/);
+  assert.equal((await request('/plugins/discord/save',{...policy,callNoiseFilter:'invalid',revision:await revision()})).status,400);
+  for (const callVolume of ['9','201','90.5','NaN',''])
+    assert.equal((await request('/plugins/discord/save',{...policy,callVolume,revision:await revision()})).status,400);
   const roomSettings = {...policy,voiceMode:'stt',sttModel:'speech',ttsModel:'synth',callChannel:room};
   assert.equal((await request('/plugins/discord/save',{...roomSettings,ttsModel:'',revision:await revision()})).status,400);
   assert.equal((await request('/plugins/discord/save',{...roomSettings,revision:await revision()})).status,303);
@@ -767,6 +819,28 @@ test('独立宿主进程：配置、网页续聊、频道/讨论串隔离、多�
   assert.ok(trace.at > 0);
   assert.deepEqual(trace.steps,['已收到发言','语音转写','已听取发言','等待聊天模型回复','回复已生成，正在合成语音','正在播放','播放完成']);
   assert.doesNotMatch(JSON.stringify(trace),/港口月亮|我说的是月亮/);
+  const checkNoise = async () => {
+    const count = [speechRequests.length,directRequests.length,calls.length,synthesisRequests.length];
+    await service().noise(owner);
+    await until(async()=>(await diagnostics()).voiceDiagnostics.lastSpeech?.steps.at(-1)?.includes('已过滤环境噪声'));
+    assert.deepEqual([speechRequests.length,directRequests.length,calls.length,synthesisRequests.length],count);
+  };
+  assert.deepEqual(await service().volumes(),[100]);
+  assert.equal((await request('/plugins/discord/save',{...roomSettings,callVolume:'65',revision:await revision()})).status,303);
+  assert.match(await (await request(settings)).text(),/name="callVolume"[^>]+value="65"/);
+  await checkNoise();
+  assert.equal((await request('/plugins/discord/save',{...roomSettings,callNoiseFilter:'strong',revision:await revision()})).status,303);
+  assert.match(await (await request(settings)).text(),/value="strong" selected>加强/);
+  assert.deepEqual(await service().joined(),[room]);
+  await checkNoise();
+  assert.equal((await request('/plugins/discord/save',{...roomSettings,callNoiseFilter:'off',revision:await revision()})).status,303);
+  const afterFiltering = speechRequests.length;
+  await service().noise(owner);
+  await until(async()=>(await service().played()).length===2);
+  assert.equal(speechRequests.length,afterFiltering+1);
+  // Older settings forms omit callVolume and must keep the saved gain.
+  assert.deepEqual(await service().volumes(),[100,65]);
+  assert.equal((await request('/plugins/discord/save',{...roomSettings,callNoiseFilter:'balanced',revision:await revision()})).status,303);
   synthesisStatus = 503;
   await service().speak(owner);
   await until(async () => (await diagnostics()).voiceDiagnostics.lastSpeech.steps.some(step=>step.includes('HTTP 503')));
@@ -785,6 +859,7 @@ test('独立宿主进程：配置、网页续聊、频道/讨论串隔离、多�
   assert.match(calls.at(-1),/"nickname":"拨号时的名字"/);
   assert.ok(directRequests.at(-1).body.messages[1].content[0].audio_url.url.startsWith('data:audio/wav;base64,'));
   assert.equal(speechRequests.length,sttBeforeDirectCall);
+  await checkNoise();
   await service().visitor();
   await until(async()=>(await service().sent()).at(-1).body.content.includes('通话已结束'));
   assert.match(await dial(),/独自进入/);
@@ -940,6 +1015,7 @@ test('独立宿主进程：配置、网页续聊、频道/讨论串隔离、多�
   await service().visitor(friend,null);
   await service().visitor(friend);
   await say(owner,'那后天呢？',false);
+  await until(async()=> (await diagnostics()).voiceDiagnostics.lastSpeech.steps.includes('未叫到名字，已跳过回复'));
   await say(owner,'小小鱼，你在吗？',true);
   assert.doesNotMatch(calls.at(-1),/苹果冻/);
   await service().visitor(friend,null);
@@ -973,6 +1049,89 @@ test('独立宿主进程：配置、网页续聊、频道/讨论串隔离、多�
   assert.equal(directRequests.length,beforeDirect+3);
   assert.equal(speechRequests.length,beforeStt);
 
+  assert.equal(judgments.length,0);
+  const smart = {...wakeSettings,callInterrupt:'auto',callJudge:'vision',callPauseMs:'3500'};
+  for (const invalid of [{callInterrupt:'invalid'},{callJudge:''},{callJudge:'missing'},{callPauseMs:'7'}])
+    assert.equal((await request('/plugins/discord/save',{...smart,...invalid,revision:await revision()})).status,400);
+  assert.equal((await request('/plugins/discord/save',{...smart,revision:await revision()})).status,303);
+  assert.match(await groupDial(),/共 2 人/);
+  const smartPage = await (await request(settings)).text();
+  assert.match(smartPage,/value="auto" selected>自主判断/);
+  assert.match(smartPage,/value="3500" selected>慢慢说/);
+  const startStory = async () => {
+    chatReply='我去散步了。看见一只小狗！';
+    await service().holdAudio();
+    await say(owner,'鱼宝，说个故事',true);
+    assert.equal((await service().pauses()).at(-1),3500);
+    chatReply='听你说';
+  };
+  await startStory();
+  const firstStory = (await service().played()).length;
+  await say(friend,'小明，过来一下',false);
+  assert.equal((await service().pauses()).at(-1),800);
+  assert.equal(judgments.at(-1).model,'vision');
+  assert.equal(judgments.at(-1).data.当前句,'我去散步了。');
+  assert.notEqual(judgments.at(-1).data.开口者,judgments.at(-1).data.正在回答);
+  assert.equal((await service().playbackStatus()).playing,true);
+  decision='FINISH';
+  await say(owner,'鱼宝，这是真的吗？',false);
+  assert.equal((await service().playbackStatus()).playing,true);
+  await service().finishAudio();
+  await until(async()=>(await service().played()).length===firstStory+1);
+  assert.match(calls.at(-1),/尚未开讲.*看见一只小狗/);
+  assert.equal(synthesisRequests.at(-1).body.input,'听你说');
+  await startStory();
+  decision='YIELD';
+  const stoppedBefore = (await service().playbackStatus()).stopped;
+  await say(friend,'给我等一下，外卖到了',false);
+  assert.equal((await service().playbackStatus()).stopped,stoppedBefore+1);
+  // An unaddressed speaker can take the floor without waking the bot.
+  await say(owner,'鱼宝，我回来了',true);
+  assert.match(calls.at(-1),/中途停下的片段.*我去散步了/);
+  await startStory();
+  const judgeGate = Promise.withResolvers();
+  decision=judgeGate.promise;
+  spokenLine='小王，几点了';
+  const judgmentsBefore=judgments.length;
+  await service().speak(friend);
+  await until(()=>judgments.length===judgmentsBefore+1);
+  await say(friend,'鱼宝，先听我说',false);
+  assert.equal((await service().playbackStatus()).stopped,stoppedBefore+2);
+  assert.equal(judgments.length,judgmentsBefore+1);
+  judgeGate.resolve('YIELD');
+  await service().visitor(friend,null);
+  await say(owner,'说点别的吧',true);
+  assert.doesNotMatch(calls.at(-1),/通话播放提示/);
+  await startStory();
+  decision='KEEP';
+  for (const line of ['嗯嗯','哈哈','对对对']) await say(owner,line,false);
+  assert.equal((await service().playbackStatus()).playing,true);
+  decision='YIELD';
+  await say(owner,'等等，我的外卖到了！',true);
+  assert.match(calls.at(-1),/中途停下的片段.*我去散步了/);
+  assert.match(calls.at(-1),/我的外卖到了/);
+  assert.equal((await service().playbackStatus()).stopped,stoppedBefore+3);
+  assert.doesNotMatch(JSON.stringify((await diagnostics()).voiceDiagnostics),/外卖|散步|小狗/);
+
+  // Use the actual host's transient session and its own clock, without forging a user message.
+  const setTopic = callTopicSeconds=>revision().then(rev=>request('/plugins/discord/save',
+    {...smart,callTopicSeconds,revision:rev}));
+  assert.equal((await setTopic('5')).status,400);
+  assert.equal((await setTopic('15')).status,303);
+  await say(owner,'刚才聊到的薄荷茶很好喝',true);
+  const beforeTopic = (await service().played()).length;
+  chatReply = '我忽然想起花园里的薄荷了。';
+  await delay(15100);
+  await until(async()=>(await service().played()).length===beforeTopic+1);
+  assert.match(calls.at(-1),/语音房里安静了一会儿/);
+  assert.match(calls.at(-1),/薄荷茶很好喝/);
+  assert.equal(synthesisRequests.at(-1).body.input,chatReply);
+  assert.equal((await setTopic('0')).status,303);
+  chatReply='在呀';
+  await say(owner,'那片花园怎么样了？',true);
+  assert.match(calls.at(-1),/我忽然想起花园里的薄荷了/);
+  assert.doesNotMatch(calls.at(-1),/语音房里安静了一会儿/);
+
   const bubbleForm = {bubbleScope:'dm',bubbleRule:'sentence',bubbleLimit:'150',bubblePattern:'',bubbleMinMs:'0',bubbleMaxMs:'0'};
   chatReply = '好呀！你想吃什么？我陪你去。';
   const bubblePreview = await request('/plugins/discord/bubble-preview',{...bubbleForm,sample:chatReply});
@@ -987,5 +1146,163 @@ test('独立宿主进程：配置、网页续聊、频道/讨论串隔离、多�
   assert.equal(bubbles[0].body.message_reference.message_id,bubbleId);
   assert.ok(bubbles.slice(1).every(row=>!row.body.message_reference));
   assert.equal(calls.length,beforeBubbles+1);
+  const latestReply = await until(async () => {
+    const row = (await diagnostics()).deliveries?.[0];
+    return row?.state === 'sent' && row;
+  });
+  assert.ok(Number.isFinite(latestReply.at));
+  assert.deepEqual(latestReply,{at:latestReply.at,scope:'dm',format:'text',state:'sent',confirmed:3,total:3});
+  assert.match(await (await request(settings)).text(),/id="delivery-log"/);
+  assert.equal((await request(reconnectPath,{revision:await revision()})).status,303);
+  assert.equal((await diagnostics()).deliveries,undefined);
+  const interactions = {...policy,interactionSettings:'1',typing:'on',reactions:'on'};
+  const flags = await (await request(settings)).text();
+  assert.match(flags,/name="typing" type="checkbox" checked/);
+  assert.match(flags,/name="reactions" type="checkbox" checked/);
+  const firstReaction = fresh(800);
+  const count = (await service().sent()).length;
+  const typingBefore = (await service().typing()).length;
+  const gate = Promise.withResolvers();
+  chatReply = '🎉\n辛苦了！';
+  blockNextChat = gate.promise;
+  try {
+    await send({...dm,id:firstReaction,content:'今天项目上线啦'});
+    await until(async () => (await service().typing()).length > typingBefore);
+    if (app.sessions.contextProviders) assert.match(calls.at(-1),/Discord 支持给本轮来信点表情/);
+    assert.equal((await service().reactions()).length,0);
+  } finally { gate.resolve(); }
+  await until(async () => (await service().sent()).length > count);
+  assert.equal((await service().sent()).at(-1).body.content,'辛苦了！');
+  assert.equal((await service().reactions()).at(-1),'/channels/'+dmChannel+'/messages/'+firstReaction+'/reactions/'+encodeURIComponent('🎉')+'/@me');
+  chatReply = '👍';
+  const only = fresh(801);
+  await send({...group,id:only,content:'<@'+bot+'> 收到啦'});
+  await until(async () => (await diagnostics()).deliveries?.[0]?.format === 'reaction');
+  assert.equal((await service().reactions()).at(-1),'/channels/'+channel+'/messages/'+only+'/reactions/'+encodeURIComponent('👍')+'/@me');
+  assert.equal((await service().sent()).length,count+1);
+  assert.equal((await request('/plugins/discord/save',{...interactions,typing:'',reactions:'',revision:await revision()})).status,303);
+  const off = await (await request(settings)).text();
+  assert.doesNotMatch(off,/name="(?:reactions|typing)" type="checkbox" checked/);
+  const afterToggle = (await service().sent()).length, reacted = (await service().reactions()).length;
+  const pulses = (await service().typing()).length;
+  blockNextChat = delay(900);
+  await send({...dm,id:fresh(802),content:'再来一次'});
+  await until(async () => (await service().sent()).length > afterToggle);
+  assert.equal((await service().sent()).at(-1).body.content,'👍');
+  assert.equal((await service().reactions()).length,reacted);
+  assert.equal((await service().typing()).length,pulses);
+  assert.doesNotMatch(calls.at(-1),/Discord 支持给本轮来信点表情/);
 
+  const waiting = {...interactions,channelWaitMs:'500',customEmojis:'on'};
+  assert.equal((await request('/plugins/discord/save',{...waiting,channelWaitMs:'5001',revision:await revision()})).status,400);
+  assert.equal((await request('/plugins/discord/save',{...waiting,revision:await revision()})).status,303);
+  const mutate = (t, data) => service().emit({t,d:data});
+  const oldCount = calls.length;
+  chatReply='改好啦';
+  const one = fresh(900), two=fresh(901), three=fresh(902);
+  await send({...dm,id:one,content:'待撤回口令橙子'});
+  await send({...dm,id:two,content:'旧口令葡萄'});
+  await send({...dm,id:three,content:'保留口令西柚'});
+  await mutate('MESSAGE_UPDATE',{id:two,channel_id:dmChannel,content:'新口令蓝莓'});
+  await mutate('MESSAGE_DELETE',{id:one,channel_id:dmChannel});
+  await until(async () => (await service().sent()).at(-1)?.body.content==='改好啦');
+  assert.equal(calls.length,oldCount+1);
+  assert.match(calls.at(-1),/新口令蓝莓[\s\S]*保留口令西柚/);
+  assert.doesNotMatch(calls.at(-1),/待撤回口令橙子|旧口令葡萄|happyfish/);
+  assert.equal((await service().sent()).at(-1).body.message_reference.message_id,two);
+  await mutate('MESSAGE_UPDATE',{id:two,channel_id:dmChannel,content:'发送后编辑'});
+  chatReply=':happyfish:\n嘿嘿 :happyfish:';
+  const groupLoc={guild_id:server,channel_id:channel};
+  const editId=fresh(903), dropId=fresh(904), unmentionId=fresh(905);
+  await send({...group,id:editId,content:'<@'+bot+'> 最初的句子'});
+  await send({...group,id:dropId,content:'<@'+bot+'> 批量撤销'});
+  await send({...group,id:unmentionId,content:'<@'+bot+'> 撤掉提及'});
+  await mutate('MESSAGE_DELETE_BULK',{...groupLoc,ids:[dropId]});
+  await mutate('MESSAGE_UPDATE',{...groupLoc,id:unmentionId,content:'不再叫你了',mentions:[]});
+  await mutate('MESSAGE_UPDATE',{...groupLoc,id:editId,content:'<@'+bot+'> 修改后的句子 <a:happyfish:'+friend+'>'});
+  await until(async () => (await service().sent()).at(-1)?.body.content==='嘿嘿 <a:happyfish:'+friend+'>');
+  assert.equal(calls.length,oldCount+2);
+  assert.match(calls.at(-1),/修改后的句子 :happyfish:/);
+  assert.doesNotMatch(calls.at(-1),/最初的句子|批量撤销|撤掉提及|不再叫你了|发送后编辑/);
+  if (app.sessions.contextProviders) assert.match(calls.at(-1),/本服务器可用的自定义表情名称包括 :happyfish:/);
+  assert.equal((await service().reactions()).at(-1),'/channels/'+channel+'/messages/'+editId+'/reactions/'+encodeURIComponent('a:happyfish:'+friend)+'/@me');
+  await delay(400);
+  assert.equal(calls.length,oldCount+2);
+
+
+  const mediaConfig={...policy,imageMode:'describe',mediaSettings:'1',stickers:'on',lookupReplies:'on'};
+  const applyMedia = async fields=>{
+    assert.equal((await request('/plugins/discord/save',{...mediaConfig,...fields,revision:await revision()})).status,303);
+    await until(async () => (await (await request(statusPath)).json()).online);
+  };
+  await applyMedia({quoteImages:'on'});
+  chatReply='看到了';
+  const missingQuote={...dm,id:fresh(950),type:19,message_reference:{channel_id:dmChannel,message_id:friend},content:'你说的这个呢？'};
+  await sendAndRead(missingQuote);
+  assert.match(calls.at(-1),/补回的老消息/);
+  const stickersOnly={...dm,id:fresh(951),content:'',sticker_items:[{name:'摇尾巴',format_type:1,id:bot}]};
+  const previousVision = visionRequests.length;
+  await sendAndRead(stickersOnly);
+  assert.equal(visionRequests.length,previousVision+1);
+  assert.match(visionRequests.at(-1).messages[1].content[0].text,/当前消息的贴纸.*摇尾巴/);
+  assert.match(calls.at(-1),/摇尾巴/);
+  const oldPicture={...media,author:{id:bot},channel_id:dmChannel,id:friend};
+  await sendAndRead({...missingQuote,id:fresh(952),referenced_message:oldPicture});
+  assert.match(visionRequests.at(-1).messages[1].content[0].text,/引用原文的图片/);
+  assert.equal(visionRequests.length,previousVision+2);
+  await applyMedia({quoteImages:'',lookupReplies:''});
+  await sendAndRead({...missingQuote,id:fresh(953),referenced_message:oldPicture});
+  assert.equal(visionRequests.length,previousVision+2);
+  await applyMedia({imageMode:'off'});
+  await sendAndRead({...stickersOnly,id:fresh(954),sticker_items:[{name:'打哈欠',format_type:1,id:bot}]});
+  assert.match(calls.at(-1),/打哈欠/);
+  assert.equal(visionRequests.length,previousVision+2);
+
+  await applyMedia({...roomSettings,channels:channel,callAliases:'鱼宝',imageMode:'describe',replyIntent:'on',
+    socialSettings:'1',socialChannels:channel,social_pictures:'on',social_share:'on',social_quietCall:'on'});
+  assert.equal(await sendAndRead({...group,id:fresh(960),mentions:[],content:'大家来欣赏一下刚画的水彩'}),'模拟自主回复');
+  assert.match(socialTasks.at(-1),/刚画的水彩/);
+  assert.doesNotMatch(socialTasks.at(-1),/网页私信暗号|私信继续|薄荷茶/);
+  await sendAndRead({...dm,id:fresh(961),content:'等会聊一下星空画展'});
+  assert.match(await dial(),/已接通/);
+  await say(owner,'这个颜色好看',false);
+  await send({...media,channel_id:channel,guild_id:server,id:fresh(962),
+    attachments:media.attachments.map(a=>({...a,url:a.url.replace(dmChannel,channel)}))});
+  const imagesBefore=visionRequests.length;
+  await say(owner,'鱼宝，看看刚发的这幅画',true);
+  assert.equal(visionRequests.length,imagesBefore+1);
+  assert.doesNotMatch(socialTasks.at(-1),/星空画展/);
+  assert.match(calls.at(-1),/星空画展/);
+  assert.match(calls.at(-1),/模拟图像观察/);
+  await sendAndRead({...dm,id:fresh(963),content:'继续聊吧'});
+  assert.match(calls.at(-1),/一对一通话.*刚发的这幅画/);
+
+  await applyMedia({...roomSettings,channels:room,callGuest:friend,callAliases:'鱼宝',replyIntent:'on',
+    socialSettings:'1',social_textVoice:'on',social_memberChanges:'on',social_activity:'on',social_voiceSignals:'on'});
+  assert.match(await dial(),/已接通/);
+  await service().signals({mute:true,deaf:false,streaming:true});
+  await service().emit({t:'PRESENCE_UPDATE',d:{user:{id:owner},guild_id:server,status:'online',
+    activities:[{type:0,name:'星球探险',details:'隐藏任务关卡'}]}});
+  const playedBefore=(await service().played()).length, sentBefore=(await service().sent()).length;
+  const typed={...group,id:fresh(969),channel_id:room,mentions:[],content:'闭麦时打字'};
+  await send(typed);
+  await send(typed);
+  await until(async()=>(await service().played()).length===playedBefore+1);
+  assert.match(calls.at(-1),/语音房文字.*闭麦时打字/);
+  assert.doesNotMatch(calls.at(-1),/隐藏任务关卡/);
+  if (typeof app.sessions.contextProviders?.collect==='function') {
+    assert.match(calls.at(-1),/星球探险/);
+    const reference=calls.at(-1).split('\n').find(line=>line.startsWith('[{"plugin":"discord"'));
+    assert.match(JSON.parse(reference)[0].text,/"闭麦":true.*"正在共享屏幕":true/);
+  }
+  await service().visitor(friend);
+  await until(async()=>(await service().played()).length===playedBefore+2);
+  assert.match(socialTasks.at(-1),/加入.*港口月亮/);
+  assert.doesNotMatch(socialTasks.at(-1),/星球探险|闭麦时打字|星空画展/);
+  await send({...typed,id:fresh(970),author:{id:friend},mentions:[{id:bot}],content:'<@'+bot+'> 我加入啦'});
+  await until(async()=>(await service().played()).length===playedBefore+3);
+  assert.match(calls.at(-1),/我加入啦/);
+  assert.doesNotMatch(calls.at(-1),/星球探险|闭麦时打字/);
+  assert.equal((await service().sent()).length,sentBefore);
+  assert.match(await sendAndRead({...dm,id:fresh(971),content:'鲸鲸挂断'}),/已挂断/);
 });

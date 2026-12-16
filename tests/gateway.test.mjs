@@ -12,7 +12,7 @@ test('真实 SDK 在本机 Gateway 登录、REST 投递并恢复断线会话', {
   const account = '100000000000000001', owner = '100000000000000002', dmId = '100000000000000003';
   const message = { type:0, id:'100000000000000004', channel_id:dmId, content:'你好',
     author:{id:owner, username:'用户', discriminator:'0'}, mentions:[], attachments:[], embeds:[] };
-  let url, socket, intents, resumed = false, posted, dispose;
+  let url, socket, intents, resumed = false, posted, dispose, reaction, typing;
   const server = createServer(async (req, res) => {
     res.setHeader('Content-Type', 'application/json');
     const reply = value => res.end(JSON.stringify(value));
@@ -21,6 +21,13 @@ test('真实 SDK 在本机 Gateway 登录、REST 投递并恢复断线会话', {
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
     if (req.url.endsWith('/users/@me/channels')) return reply({ id:dmId, type:1, recipients:[{id:owner}] });
+    if (req.url.endsWith('/typing') || req.url.endsWith('/@me')) {
+      if (req.method === 'PUT') reaction = req.url;
+      if (req.method === 'POST') typing = req.url;
+      res.removeHeader('Content-Type');
+      res.writeHead(204);
+      return res.end();
+    }
     if (req.url.endsWith('/channels/'+dmId+'/messages')) {
       posted = JSON.parse(Buffer.concat(chunks));
       return reply({id:'100000000000000005', channel_id:dmId});
@@ -65,7 +72,8 @@ test('真实 SDK 在本机 Gateway 登录、REST 投递并恢复断线会话', {
     web:{page(){},api(){}}, logger:{warn(){}}, channels:{register(adapter) {
       return {dispose(){}, async receive(input) {
         received = input;
-        await adapter.send({ account, peer:input.peer, replyTo:input.messageId, deliveryId:'local', text:'收到' }, {signal:controller.signal});
+        await delay(500);
+        await adapter.send({ account, peer:input.peer, replyTo:input.messageId, deliveryId:'local', text:'🎉\n收到' }, {signal:controller.signal});
         return {status:'sent'};
       }};
     }}};
@@ -81,8 +89,10 @@ test('真实 SDK 在本机 Gateway 登录、REST 投递并恢复断线会话', {
   await waitFor(() => posted);
   assert.equal(received.text,'你好');
   assert.equal(posted.content,'收到');
+  assert.ok(typing?.endsWith('/channels/'+dmId+'/typing'));
+  assert.ok(reaction?.endsWith('/channels/'+dmId+'/messages/'+message.id+'/reactions/'+encodeURIComponent('🎉')+'/@me'));
   assert.equal(posted.message_reference.message_id,message.id);
-  assert.equal(intents, GatewayIntentBits.Guilds | GatewayIntentBits.GuildMessages | GatewayIntentBits.DirectMessages);
+  assert.equal(intents, GatewayIntentBits.Guilds | GatewayIntentBits.GuildExpressions | GatewayIntentBits.GuildMessages | GatewayIntentBits.DirectMessages);
   socket.close(4000, 'reconnect test');
   await waitFor(() => resumed);
 });

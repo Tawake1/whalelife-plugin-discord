@@ -4,12 +4,14 @@
 import { Client, GatewayIntentBits, Options } from 'discord.js';
 import { startPlugin } from './plugin.mjs';
 
-export function makeClient({ replyIntent = false, callChannel = '' } = {}) {
+export function makeClient({ replyIntent = false, callChannel = '', social = {} } = {}) {
   return new Client({
-    intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages, GatewayIntentBits.DirectMessages,
+    intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildExpressions, GatewayIntentBits.GuildMessages, GatewayIntentBits.DirectMessages,
+      ...(social.activity ? [GatewayIntentBits.GuildPresences] : []),
+      ...(social.feedback ? [GatewayIntentBits.DirectMessageReactions,GatewayIntentBits.GuildMessageReactions] : []),
       ...(callChannel ? [GatewayIntentBits.GuildVoiceStates] : []),
       ...(replyIntent ? [GatewayIntentBits.MessageContent] : [])],
-    makeCache: Options.cacheWithLimits({ ...Options.DefaultMakeCacheSettings, MessageManager: 0 }),
+    makeCache: Options.cacheWithLimits({ ...Options.DefaultMakeCacheSettings, MessageManager: 0, PresenceManager: 0 }),
     rest: { retries: 0, timeout: 15000 },
     allowedMentions: { parse: [], repliedUser: false }
   });

@@ -3,7 +3,7 @@
  */
 import { createHash } from 'node:crypto';
 import { observationClient } from './vision.mjs';
-import { snowflake } from './transport.mjs';
+import { quotedMessage, snowflake, stickersOf } from './transport.mjs';
 
 export const hostImageLimitMiB = 4;
 const maxPictures = 10;
@@ -49,18 +49,58 @@ export function attachmentHint(attachments, supported, model) {
   return '';
 }
 
+// Only internally constructed items can use the sticker endpoint.
+const stickerSource = Symbol('sticker');
+const optionalPicture = Symbol('optional');
+
+export function messagePictures(data, botId, config) {
+  const attachments = [...(Array.isArray(data.attachments) ? data.attachments : [])];
+  const images = imageAttachments(data);
+  const labels = [];
+  function add(item, label) {
+    if (images.length >= maxPictures) return;
+    const extra = {...item,[optionalPicture]:true};
+    images.push(extra);
+    labels.push('图'+attachments.push(extra)+'为'+label);
+  }
+  function stickers(message, prefix) {
+    if (config.stickers === false) return;
+    for (const {id,name,format} of stickersOf(message)) {
+      if (![1,2,4].includes(format)) continue;
+      const url = format === 4 ? 'https://media.discordapp.net/stickers/'+id+'.gif?format=png' :
+        'https://cdn.discordapp.com/stickers/'+id+'.png';
+      add({[stickerSource]:url,content_type:'image/png'},prefix+'贴纸'+JSON.stringify(name));
+    }
+  }
+  stickers(data,'当前消息的');
+  const original = config.quoteImages && quotedMessage(data,botId);
+  if (original) {
+    for (const file of imageAttachments(original)) {
+      if (!file.spoiler && !String(file.filename || '').startsWith('SPOILER_')) add(file,'引用原文的图片');
+    }
+    stickers(original,'引用原文的');
+  }
+  return {images,attachments,caption:labels.length ? '【图片来源】'+labels.join('，')+'。只根据收到的画面判断，贴纸可参考名称和可见表情。' : ''};
+}
+
 class ImageFormatError extends Error {}
 class ImageSizeError extends Error {}
 
 async function discordImage(attachment, channel, signal, download, limit) {
-  const url = new URL(attachment.url);
-  const parts = url.pathname.split('/');
-  if (url.origin !== 'https://cdn.discordapp.com' || url.username || url.password ||
-      parts.length !== 5 || parts[1] !== 'attachments' || parts[2] !== channel ||
-      !snowflake(attachment.id) || parts[3] !== attachment.id || !parts[4])
-    throw Error('invalid attachment location');
-  if (!Number.isSafeInteger(attachment.size) || attachment.size < 1 || attachment.size > limit)
-    throw Error('invalid image size');
+  const sticker = attachment[stickerSource];
+  const url = new URL(sticker || attachment.url);
+  if (sticker) {
+    limit = Math.min(limit,2 * 1024 * 1024);
+    signal = AbortSignal.any([signal,AbortSignal.timeout(6000)]);
+  } else {
+    const parts = url.pathname.split('/');
+    if (url.origin !== 'https://cdn.discordapp.com' || url.username || url.password ||
+        parts.length !== 5 || parts[1] !== 'attachments' || parts[2] !== channel ||
+        !snowflake(attachment.id) || parts[3] !== attachment.id || !parts[4])
+      throw Error('invalid attachment location');
+    if (!Number.isSafeInteger(attachment.size) || attachment.size < 1 || attachment.size > limit)
+      throw Error('invalid image size');
+  }
   const response = await download(url, { signal, redirect: 'error', credentials: 'omit' });
   const length = response.headers.get('content-length');
   const responseSize = length !== null && /^\d+$/.test(length) ? Number(length) : null;
@@ -183,7 +223,8 @@ export async function imageNote({ ctx, account, channel, input, images, attachme
     if (index >= maxPictures) { overflow.push(number); continue; }
     const format = {number, declared_type:typeof attachment.content_type === 'string' ? attachment.content_type : null, detected_type:null};
     formats.push(format);
-    if (attachment.size > limit) oversized.push(number);
+    if (attachment[optionalPicture] && attachment.size > limit) reasons[number] = '附带图片超过单图上限。';
+    else if (attachment.size > limit) oversized.push(number);
     else eligible.push({attachment, format});
   }
   if (!eligible.length) {
@@ -219,7 +260,8 @@ export async function imageNote({ ctx, account, channel, input, images, attachme
           }
         } catch (error) {
           signal.throwIfAborted();
-          if (error instanceof ImageSizeError) oversized.push(number);
+          if (attachment[optionalPicture]) reasons[number] = '贴纸或引用图片不可用，沿用文字。';
+          else if (error instanceof ImageSizeError) oversized.push(number);
           else if (error instanceof ImageFormatError) unknownFormats.push(number);
           else {
             const timedOut = timeout.aborted || error?.name === 'TimeoutError';
@@ -246,6 +288,12 @@ export async function imageNote({ ctx, account, channel, input, images, attachme
       stopTyping?.();
     }
   }
+  if (state === 'failed' && images.every(item=>item[optionalPicture]) && !native.length) {
+    state = 'skipped';
+    for (const item of formats) reasons[item.number] ??= '贴纸或引用图片未识别。';
+  }
+  const missingExtras = formats.filter(f=>reasons[f.number] && attachments[f.number-1]?.[optionalPicture]);
+  if (state === 'skipped' && missingExtras.length) note = '附带画面不可用，请只参考贴纸名称或引用说明。';
   const described = state === 'done' ? forDescription.map(p => p.number) : [];
   if (state === 'failed') {
     // At this stage note is a local, fixed failure message; never expose captions or provider errors.
@@ -288,6 +336,8 @@ export async function imageNote({ ctx, account, channel, input, images, attachme
     notices.push(detail + '，请分条重发这些图。');
     unavailable.push(detail + '，内容未知。');
   }
+  if (missingExtras.length && state === 'done')
+    unavailable.push(missingExtras.map(f=>'图'+f.number).join('、')+'画面不可用，请只参考文字。');
   if (unavailable.length) {
     const summary = '【附件状态】' + unavailable.join('');
     if (state === 'done') note += (note ? '\n' : '') + summary;

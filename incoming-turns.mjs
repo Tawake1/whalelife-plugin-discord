@@ -11,9 +11,18 @@ export function incomingTurns(handle, signal, report) {
   const admission = new Map();
   const live = new Map();
   const pendingIds = new Set();
+  // Only waiting items are mutable. Nothing already submitted can run twice on edit.
+  const waiting = new Map();
+  const deleted = new Set();
   signal.addEventListener('abort', () => {
     for (const batch of collecting.values()) clearTimeout(batch.timer);
     collecting.clear();
+    for (const batch of new Set(waiting.values())) {
+      clearTimeout(batch.timer);
+      batch.release?.();
+    }
+    waiting.clear();
+    deleted.clear();
     pendingIds.clear();
     live.clear();
   }, {once:true});
@@ -29,6 +38,7 @@ export function incomingTurns(handle, signal, report) {
 
   async function open(item, peer, remember) {
     const turn = await handle().openTurn(item.input, {signal});
+    item.admitted?.(turn.sessionId);
     const result = turn.result();
     const current = {turn, result, sender:item.input.sender};
     if (remember && !turn.duplicate) live.set(peer, current);
@@ -104,44 +114,87 @@ export function incomingTurns(handle, signal, report) {
           await open(item, peer, true);
         } else {
           live.delete(peer);
-          finish(item, handle().receive(item.input, {signal}));
+          if (item.admitted && typeof handle().openTurn === 'function') {
+            const single = await open(item, peer, false);
+            try { await single?.turn.closeInput(); } catch (error) { report(error); }
+          } else finish(item, handle().receive(item.input, {signal}));
         }
       } catch (error) { discard(item, error); }
     }
     if (ready.length) await privateTurn(peer, ready);
   }
 
-  function queue(peer, items, mode) {
+  function queue(peer, items, mode, hold) {
     const previous = admission.get(peer) ?? Promise.resolve();
-    const next = previous.then(() => submit(peer, items, mode)).catch(report);
+    const ready = hold ? Promise.all([previous,hold]) : previous;
+    const next = ready.then(() => {
+      if (items.length && !signal.aborted) return submit(peer, items, mode);
+    }).catch(report);
     admission.set(peer, next);
     void next.then(() => { if (admission.get(peer) === next) admission.delete(peer); });
   }
 
-  function flush(peer, batch) {
-    if (collecting.get(peer) !== batch) return;
-    collecting.delete(peer);
+  function flush(batch) {
     clearTimeout(batch.timer);
-    queue(peer, batch.items, 'quiet');
+    for (const item of batch.items) waiting.delete(item.input.messageId);
+    if (batch.release) return batch.release();
+    if (collecting.get(batch.peer) !== batch) return;
+    collecting.delete(batch.peer);
+    if (batch.items.length) queue(batch.peer, batch.items, 'quiet');
+  }
+
+  function schedule(batch) {
+    clearTimeout(batch.timer);
+    batch.timer = setTimeout(() => flush(batch), batch.delay);
   }
 
   return {
     busy: peer => collecting.has(peer) || admission.has(peer),
+    revise(id, channel, guild, patch) {
+      const batch = waiting.get(id);
+      if (!batch) return;
+      const index = batch.items.findIndex(row => row.input.messageId === id);
+      const item = batch.items[index];
+      if (!item || item.channel !== channel || item.guild !== guild) return;
+      if (patch) {
+        const next = item.edit?.(patch);
+        if (next === undefined) return;
+        if (next) {
+          batch.items[index] = next;
+          if (!batch.release) schedule(batch);
+          return;
+        }
+      }
+      batch.items.splice(index,1);
+      waiting.delete(id);
+      pendingIds.delete(id);
+      deleted.add(id);
+      if (deleted.size > 512) deleted.delete(deleted.values().next().value);
+      if (!batch.items.length) flush(batch);
+    },
     add(item, mode, delay) {
       const {peer, messageId} = item.input;
-      if (signal.aborted || pendingIds.has(messageId)) return;
+      if (signal.aborted || pendingIds.has(messageId) || deleted.has(messageId)) return;
       pendingIds.add(messageId);
       const batch = collecting.get(peer);
       if (mode !== 'quiet') {
-        if (batch) flush(peer, batch);
-        queue(peer, [item], mode);
+        if (batch) flush(batch);
+        if (item.guild && delay > 0) {
+          // A fixed window per message keeps chatty users from delaying other senders.
+          const hold = Promise.withResolvers();
+          const slot = {items:[item], delay, release:hold.resolve};
+          waiting.set(messageId,slot);
+          schedule(slot);
+          queue(peer,slot.items,mode,hold.promise);
+        } else queue(peer, [item], mode);
         return;
       }
-      const group = batch ?? {items:[], timer:undefined};
+      const group = batch ?? {peer,items:[]};
+      group.delay = delay;
       collecting.set(peer, group);
       group.items.push(item);
-      clearTimeout(group.timer);
-      group.timer = setTimeout(() => flush(peer, group), delay);
+      waiting.set(messageId,group);
+      schedule(group);
     }
   };
 }

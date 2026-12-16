@@ -1,12 +1,16 @@
 /*! Copyright (c) 2026 WhaleLife Discord plugin contributors.
  * SPDX-License-Identifier: AGPL-3.0-only. See LICENSE-ADDITIONAL.
  */
+import { connectAutonomy } from './autonomy.mjs';
+import { ownerActivity } from './presence.mjs';
+import { createSocial, socialDefaults, stickerGuide, validateSocial } from './social.mjs';
+import { guildEmojis, emojiReference } from './guild-emoji.mjs';
 import { isDeepStrictEqual } from 'node:util';
 import { randomUUID } from 'node:crypto';
 import { ChannelType, Events, PermissionFlagsBits } from 'discord.js';
-import { allowedChannel, deliver, incoming, snowflake, startImageTyping } from './transport.mjs';
+import { allowedChannel, deliver, incoming, resolveReply, snowflake, typingIndicators } from './transport.mjs';
 import { registerCommand, handleCommand, voiceCommand } from './commands.mjs';
-import { attachmentHint, describePictures, hostImageLimitMiB, imageAttachments, imageLimitFor, imageNote, maxImageLimitMiB, validImageLimit } from './images.mjs';
+import { attachmentHint, describePictures, hostImageLimitMiB, imageAttachments, imageLimitFor, imageNote, messagePictures, maxImageLimitMiB, validImageLimit } from './images.mjs';
 import { expiredImage, scheduleReceiptCleanup } from './receipts.mjs';
 import { incomingTurns, defaultQuietMs, minQuietMs, maxQuietMs } from './incoming-turns.mjs';
 import { acceptsVoice, listeningConnection, synthesisConnection, synthesizeReply, speechConnection, readVoice, VoiceNotice } from './voice.mjs';
@@ -14,9 +18,10 @@ import { voiceChannelIds } from './voice-channels.mjs';
 import { callAliases } from './call-address.mjs';
 import { callGuestIds, createCalls } from './calls.mjs';
 import { bubbleDefaults, validateBubbles } from './bubbles.mjs';
+import { validateDialogue } from './call-dialogue.mjs';
 import { setupPage } from './settings.mjs';
 
-const defaults = { bubbles:bubbleDefaults, enabled: false, callChannel:'', callGuest:'', callOnName:false, callAliases:'', finishReplyOnJoin:false, ttsModel:'', ttsVoice:'', voiceMode:'stt', listeningModel:'', sttModel:'', dmDebounce:true, dmQuietMs:defaultQuietMs, channelMerge:true, token: '', owner: '', channels: [], pausedRoutes: [], inheritThreads: false, replyIntent: false, imageReasoning: 'auto', imageTimeout: 120, imageModel: '', imageMode: 'auto', imageLimitsMiB: {}, persona: 'whale', revision: '' };
+const defaults = { social:socialDefaults, callTopicSeconds:0, stickers:true, lookupReplies:true, quoteImages:false, callPauseMs:2400, callInterrupt:'explicit', callJudge:'', callVolume:100, callNoiseFilter:'balanced', channelWaitMs:0, customEmojis:true, typing:true, reactions:true, bubbles:bubbleDefaults, enabled: false, callChannel:'', callGuest:'', callOnName:false, callAliases:'', finishReplyOnJoin:false, ttsModel:'', ttsVoice:'', voiceMode:'stt', listeningModel:'', sttModel:'', dmDebounce:true, dmQuietMs:defaultQuietMs, channelMerge:true, token: '', owner: '', channels: [], pausedRoutes: [], inheritThreads: false, replyIntent: false, imageReasoning: 'auto', imageTimeout: 120, imageModel: '', imageMode: 'auto', imageLimitsMiB: {}, persona: 'whale', revision: '' };
 
 export function validate(config) {
   if (typeof config.enabled !== 'boolean' || typeof config.persona !== 'string' || !config.persona.trim() ||
@@ -27,6 +32,8 @@ export function validate(config) {
       !config.pausedRoutes.every(key => typeof key === 'string' && /^[1-9]\d{16,19}:[1-9]\d{16,19}$/.test(key))))
     throw Error('频道暂停记录无效。');
   validateBubbles(config.bubbles);
+  validateDialogue(config);
+  validateSocial(config);
   callAliases(config.callAliases);
   callGuestIds(config.callGuest,config.owner);
   if (voiceChannelIds(config.callChannel).length) {
@@ -37,6 +44,10 @@ export function validate(config) {
   }
   for (const value of [config.ttsModel, config.ttsVoice])
     if (value !== undefined && (typeof value !== 'string' || value.length > 256 || /[\x00-\x1f]/.test(value))) throw Error('请检查语音合成模型和音色。');
+  if (config.callVolume !== undefined && (!Number.isInteger(config.callVolume) || config.callVolume < 10 || config.callVolume > 200))
+    throw Error('通话音量请填写 10 到 200 之间的整数。');
+  if (!['off','balanced','strong'].includes(config.callNoiseFilter ?? 'balanced'))
+    throw Error('请选择有效的环境噪声过滤强度。');
   if (!['stt','direct'].includes(config.voiceMode ?? 'stt')) throw Error('请选择有效的语音输入方式。');
   if (typeof (config.listeningModel ?? '') !== 'string' || config.listeningModel?.length > 200) throw Error('直听模型 ID 无效。');
   if (config.voiceMode === 'direct' && !config.listeningModel) throw Error('启用直听前请先选择支持音频输入的模型。');
@@ -55,7 +66,9 @@ export function validate(config) {
     throw Error('请选择有效的识图思考模式。');
   if (!Number.isInteger(config.dmQuietMs ?? defaultQuietMs) || (config.dmQuietMs ?? defaultQuietMs) < minQuietMs || (config.dmQuietMs ?? defaultQuietMs) > maxQuietMs)
     throw Error('私信等待时间须为 ' + minQuietMs + ' 至 ' + maxQuietMs + ' 之间的整数毫秒。');
-  for (const flag of ['inheritThreads','replyIntent','dmDebounce','channelMerge','finishReplyOnJoin','callOnName'])
+  if (!Number.isInteger(config.channelWaitMs ?? 0) || config.channelWaitMs < 0 || config.channelWaitMs > maxQuietMs)
+    throw Error('频道等待时间须为 0 至 '+maxQuietMs+' 之间的整数毫秒。');
+  for (const flag of ['stickers','lookupReplies','quoteImages','customEmojis','typing','reactions','inheritThreads','replyIntent','dmDebounce','channelMerge','finishReplyOnJoin','callOnName'])
     if (config[flag] !== undefined && typeof config[flag] !== 'boolean') throw Error('频道设置无效。');
   if (config.enabled && (!config.token || !(config.owner || config.channels.length)))
     throw Error('连接前请填写 Bot Token，以及至少一个私信用户或频道 ID。');
@@ -71,17 +84,53 @@ function connectionCode(error) {
   return '';
 }
 
-export async function startPlugin(ctx, makeClient, downloadImage = fetch, callDriver) {
-  const saved = await ctx.config.read();
+export function configFromSaved(saved) {
+  const fresh = Object.keys(saved).length === 0;
   const legacyMode = saved.imageModel ? 'describe' : 'off';
-  let config = { ...defaults, imageMode: Object.keys(saved).length ? legacyMode : 'auto', ...saved };
+  const config = { ...defaults, imageMode:fresh ? 'auto' : legacyMode, ...saved };
+  // Only first-time setup opts into sticker sending and reaction events.
+  config.social = { ...socialDefaults, stickers:fresh, feedback:fresh, ...saved.social };
+  // Old connection-local timers never grant permission to a different plugin.
+  delete config.social.dm;
+  delete config.social.presence;
+  return config;
+}
+
+export async function startPlugin(ctx, makeClient, downloadImage = fetch, callDriver) {
+  let config = configFromSaved(await ctx.config.read());
   let status = '未连接';
   let active;
   let retryTimer;
+  const autonomy=connectAutonomy(ctx,()=>status==='已连接' && active?.handle ? active : undefined,()=>config);
+  // Optional host reference. No new tool permissions or extra model request.
+  ctx.sessions?.registerContextProvider?.(({channel, text, sessionId}) => {
+    if (channel !== 'discord' || !active) return;
+    let eligible = false, list = '', stickerList = '';
+    for (const [input, route] of active.references) {
+      if (input.text !== text || (route.sessionId && route.sessionId !== sessionId)) continue;
+      if (route.reference) {
+        if (sessionId && route.sessionId===sessionId) return route.reference();
+        continue;
+      }
+      eligible = true;
+      if (route.sessionId === sessionId && sessionId) stickerList=stickerGuide(active.social.stickers(route.guild));
+      // A matching session is required even if identical text came from two servers.
+      if (route.guild && sessionId && route.sessionId === sessionId && config.customEmojis) {
+        list = emojiReference(guildEmojis(active.client.guilds?.cache.get(route.guild)),text);
+        break;
+      }
+    }
+    if (!eligible || !config.reactions) return list + stickerList;
+    return stickerList + list + 'Discord 支持给本轮来信点表情。合适时可以只回一个标准 Emoji' +
+      (list ? ' 或本服务器提供的 :名称:' : '') + '，也可以把一个表情单独放在首行、从第二行开始写正文。普通回复直接写正文即可。';
+  });
   let lastError = '';
   function reportError(label, error, fallback = '') {
     const code = connectionCode(error) || fallback || '未提供';
     lastError = label + ' · 错误码 ' + code;
+    if (code==='4014' || code==='DisallowedIntents')
+      lastError+='。请在 Discord Developer Portal → Bot 核对已请求的权限'+
+        (config.social.activity ? ' Presence Intent' : '')+(config.replyIntent ? ' Message Content Intent' : '')+'，或关闭相应选项。';
     ctx.logger.warn(label, {code});
   }
   let tail = Promise.resolve();
@@ -96,6 +145,7 @@ export async function startPlugin(ctx, makeClient, downloadImage = fetch, callDr
     retryTimer = undefined;
     const old = active;
     active = undefined;
+    autonomy.reset();
     if (!old) return;
     old.controller.abort();
     try { old.handle?.dispose(); }
@@ -111,24 +161,72 @@ export async function startPlugin(ctx, makeClient, downloadImage = fetch, callDr
   function connect(attempt = 0) {
     if (!config.enabled) { status = '连接已关闭'; return; }
     const client = makeClient(config);
-    const run = { client, controller: new AbortController(), account: '', handle: null };
+    const run = { client, controller: new AbortController(), account: '', handle: null, deliveries: [], references:new Map() };
     active = run;
     let activeImages = 0;
     const nativeQuestions = new Map();
     const spokenInputs = new Set();
     const signal = AbortSignal.any([ctx.signal, run.controller.signal]);
+    const indicate = typingIndicators(client.rest,signal);
     run.turns = incomingTurns(() => run.handle, signal, () => {
       if (!signal.aborted) ctx.logger.warn('Discord 来信处理未完成');
     });
     const current = config;
+    const social = run.social = createSocial({ctx,run,signal,config:()=>config,online:()=>status==='已连接'});
+    if (current.social.activity) run.activity=ownerActivity(client,current);
+    const privateInputs=new Map();
     const calls = voiceChannelIds(current.callChannel).length > 0 && createCalls({ctx,client,config:current,signal,driver:callDriver,
-      receive:(input,options)=>{
+      interaction:()=>config, volume:()=>config.callVolume, noiseFilter:()=>config.callNoiseFilter,
+      bridge:social.bridge,activity:run.activity,considerMembers:social.considerMembers,
+      receive:async(input,options,picture,previous,reference)=>{
         if (run.handle.supportsSenderProfile !== true) delete input.senderProfile;
-        return run.handle.receive(input,options);
+        try {
+          if (picture) await attachCallPicture(input,picture,options.signal);
+          if (previous && previous.length+input.text.length<16000) input.text=previous+'\n'+input.text;
+          options.signal.throwIfAborted();
+          if (reference && ctx.sessions?.registerContextProvider) {
+            const {id}=await run.handle.context(input.peer);
+            options.signal.throwIfAborted();
+            run.references.set(input,{reference,sessionId:id});
+          }
+          return await run.handle.receive(input,options);
+        } finally {
+          run.references.delete(input);
+          nativeQuestions.delete(input.messageId);
+        }
       },
       notify:text=>deliver(client.rest,{account:run.account,peer:'dm:'+current.owner,text,deliveryId:randomUUID()},
         current,run.account,signal,client.channels)});
     if (calls) run.calls = calls;
+    async function attachCallPicture(input,picture,turnSignal) {
+      const {data,controller}=picture;
+      const allowed=()=>!controller.signal.aborted && !config.pausedRoutes.includes(run.account+':'+data.channel_id);
+      if (!allowed() || current.imageMode==='off' || activeImages>=3) return;
+      const direct=current.imageMode==='auto' && run.handle.supportsImageInput===true;
+      if (!direct && !current.imageModel) return;
+      const taskSignal=AbortSignal.any([turnSignal,controller.signal]);
+      let view;
+      try { view=await social.wantsPicture(input.peer,input.text,data.content,taskSignal); }
+      catch { return; }
+      if (!view || !allowed() || activeImages>=3 || Date.now()-picture.at>60000) return;
+      activeImages++;
+      try {
+        const images=imageAttachments(data);
+        const question=input.text+'\n【通话中这位发言人发来的图片】'+data.content.slice(0,320);
+        const result=await imageNote({ctx,account:run.account,channel:data.channel_id,
+          input:{text:question,messageId:data.id},images,attachments:data.attachments,
+          onPrepared:routes=>recordImages(input.messageId,routes),model:current.imageModel,direct,
+          limitMiB:direct && !current.imageModel ? hostImageLimitMiB : imageLimitFor(config.imageLimitsMiB,current.imageModel),
+          reasoning:current.imageReasoning,timeoutSeconds:current.imageTimeout,signal:taskSignal,download:downloadImage});
+        if (!allowed()) return;
+        if (result.native) {
+          input.images=result.native.map(p=>p.image);
+          if (current.imageModel) nativeQuestions.set(input.messageId,{numbers:result.native.map(p=>p.number),question});
+        }
+        input.text=(question+'\n'+(result.note || '')).slice(0,16000);
+      } catch { if (allowed()) input.text+='\n【通话图片暂时无法读取】'; }
+      finally { activeImages--; }
+    }
     function recordImages(messageId, routes) {
       run.imageReport = {messageId, ...routes};
     }
@@ -150,10 +248,11 @@ export async function startPlugin(ctx, makeClient, downloadImage = fetch, callDr
     client.on(Events.Error, error => connectionFailed('Discord 连接异常', error));
     client.on(Events.ShardError, error => connectionFailed('Discord 网关连接异常', error));
     client.on(Events.ShardReconnecting, () => { if (calls) calls.disconnect(); setStatus('正在重连'); });
-    client.on(Events.ShardResume, () => setStatus('已连接'));
+    client.on(Events.ShardResume, () => { setStatus('已连接'); autonomy.refresh(); });
     client.on(Events.ShardDisconnect, event => { if (calls) calls.disconnect(); connectionFailed('Discord 网关连接已断开',event); });
     async function dispatch(packet) {
       if (signal.aborted) return;
+      run.activity?.observe(packet);
       if (packet.t === 'READY') {
         const user = packet.d.user;
         if (!user?.bot || !snowflake(user.id)) throw Error('无效的 Bot 身份');
@@ -192,11 +291,12 @@ export async function startPlugin(ctx, makeClient, downloadImage = fetch, callDr
                 } finally { activeImages--; }
               }
             }),
-            send(message, options) {
+            async send(message, options) {
               const deliverySignal = AbortSignal.any([signal, options.signal]);
               if (message.peer.startsWith('call:')) {
                 if (!calls || message.account !== run.account) throw Error('语音通话不可用');
-                return calls.send(message,deliverySignal);
+                await calls.send(message,deliverySignal);
+                return;
               }
               const useSpeech = current.ttsModel && spokenInputs.has(message.replyTo);
               const makeAudio = async () => {
@@ -207,13 +307,23 @@ export async function startPlugin(ctx, makeClient, downloadImage = fetch, callDr
                   ctx.logger.warn('Discord 语音回复改发文字', {reason});
                 }
               };
-              return deliver(client.rest, message, current, user.id, deliverySignal, client.channels, useSpeech ? makeAudio : undefined,
-                {options:config.bubbles,store:ctx.config});
+              await deliver(client.rest, message, current, user.id, deliverySignal, client.channels, useSpeech ? makeAudio : undefined,
+                {options:config.bubbles,store:ctx.config,history:run.deliveries,reactions:config.reactions,
+                  stickers:social.stickers(message.peer.startsWith('guild:') ? message.peer.split(':')[1] : undefined),
+                  confirmed:message.transient ? undefined : social.confirmed,
+                  catalog:config.customEmojis && message.peer.startsWith('guild:') ?
+                    guildEmojis(client.guilds?.cache.get(message.peer.split(':')[1])) : undefined});
+              if (!message.transient && !signal.aborted) {
+                if (message.peer==='dm:'+current.owner)
+                  social.bridge?.remember('dm',privateInputs.get(message.replyTo),message.text);
+              }
             }
           });
           run.account = user.id;
+          social.ready();
         }
         setStatus('已连接');
+        autonomy.refresh();
         if (!run.registering) {
           run.registering = true;
           try {
@@ -250,121 +360,203 @@ export async function startPlugin(ctx, makeClient, downloadImage = fetch, callDr
             const next = { ...config, pausedRoutes };
             await ctx.config.save('config.json', next);
             config = next;
+            if (pausedRoutes.includes(run.account+':'+packet.d.channel_id)) {
+              social.clearGroup(packet.d.channel_id);
+              if (calls) calls.cancelText(packet.d.channel_id);
+            }
           }
         });
+      } else if (run.handle && ['MESSAGE_REACTION_ADD','MESSAGE_REACTION_REMOVE','MESSAGE_REACTION_REMOVE_ALL','MESSAGE_REACTION_REMOVE_EMOJI'].includes(packet.t)) {
+        social.reaction(packet.t,packet.d);
       } else if (packet.t === 'MESSAGE_CREATE' && run.handle) {
-        if (packet.d.guild_id && config.pausedRoutes.includes(run.account + ':' + packet.d.channel_id)) return;
-        const listed = current.channels.includes(packet.d.channel_id);
-        const checkParent = Boolean(packet.d.guild_id && !listed && current.inheritThreads);
-        // Reserve the peer queue before looking up a thread. Inherited routes are
-        // checked inside submit, before sending hints, reading images or calling receive.
-        const voice = packet.d.guild_id === undefined && Boolean(packet.d.flags & (1 << 13));
-        const supported = voice ? [] : imageAttachments(packet.d);
-        const direct = current.imageMode === 'auto' && run.handle.supportsImageInput === true;
-        const canRead = current.imageMode !== 'off' && (direct || Boolean(current.imageModel));
-        const limitMiB = direct && !current.imageModel ? hostImageLimitMiB : imageLimitFor(config.imageLimitsMiB, current.imageModel);
-        const images = canRead ? supported : [];
-        if ((voice || supported.length) && expiredImage(packet.d.id)) return;
-        const hint = voice ? '' : supported.length && current.imageMode === 'auto' && !canRead
-          ? '当前宿主需要辅助模型转述图片。请选择图片识别模型，或升级至 WhaleLife v0.1.5 后重发。'
-          : attachmentHint(packet.d.attachments, supported, canRead);
-        const textInput = incoming(packet.d, run.account, current, '', listed || checkParent);
-        if (!voice && !textInput && !images.length && !hint) return;
-        const input = textInput ?? incoming(packet.d, run.account, current, voice ? '语音留言' : '请看看这张图。', listed || checkParent);
-        if (!input) return;
-        const sendImageStatus = (text, kind = 'status') => deliver(client.rest, {account: run.account, peer: input.peer, text,
-          replyTo: input.messageId, deliveryId: 'discord-image-' + kind + ':' + input.messageId}, current, run.account, signal, client.channels);
-        const command = packet.d.content.trim();
-        if (calls && input.peer === 'dm:'+current.owner && packet.d.type === 0 && !packet.d.attachments?.length &&
-            ['鲸鲸通话','鲸鲸组队通话','鲸鲸挂断'].includes(command)) {
-          const answer = await calls.control(input,command);
-          if (answer && !signal.aborted) await sendImageStatus(answer,'call');
+        if (!packet.d.guild_id && packet.d.author?.id===config.owner) autonomy.incoming();
+        if (calls && calls.offerPicture(packet.d)) return;
+        if (calls && calls.offerText(packet.d)) {
+          social.clearGroup(packet.d.channel_id);
           return;
         }
-        if (run.handle.supportsSenderProfile !== true) delete input.senderProfile;
-        let fallbackContext;
-        const mode = packet.d.guild_id ? (config.channelMerge ? 'live' : 'single') : (config.dmDebounce ? 'quiet' : 'single');
-        run.turns.add({input, question:textInput?.text || '',
-          async prepare(batchQuestion) {
-            signal.throwIfAborted();
-            if (checkParent) {
-              const allowed = await allowedChannel(current, packet.d.guild_id, packet.d.channel_id, client.channels);
-              if (!allowed || signal.aborted) return;
-            }
-            if (voice) {
-              const model = current.voiceMode === 'direct' ? current.listeningModel : current.sttModel;
-              const stopTyping = model && startImageTyping(client.rest, packet.d.channel_id, signal);
-              try {
-                const result = await readVoice(ctx, {mode:current.voiceMode, model, account:run.account,
-                  channel:packet.d.channel_id, messageId:input.messageId, attachment:packet.d.attachments?.[0], signal, download:downloadImage});
-                const label = result.mode === 'direct' ? '【原声听取】' : '【语音转写】';
-                const spoken = incoming({...packet.d, content:[packet.d.content.trim(), label+result.text].filter(Boolean).join('\n')},
-                  run.account, current).text;
-                if (spoken.length > 16000) throw new VoiceNotice('这条语音和附带文字太长，请分条重发。');
-                input.text = spoken;
-                if (current.ttsModel) spokenInputs.add(input.messageId);
-              } catch (error) {
-                signal.throwIfAborted();
-                await sendImageStatus(error instanceof VoiceNotice ? error.message : '未能读取语音，请重新发送。', 'voice');
-                if (!textInput) return;
-              } finally { if (stopTyping) stopTyping(); }
-            }
-            if (hint) {
-              if (!canRead && supported.length) {
-                const skipped = packet.d.attachments.flatMap((file,i) => supported.includes(file) ? [i+1] : []);
-                const reason = current.imageMode === 'off' ? '图片识别已关闭。' : '当前宿主需要配置辅助识图模型。';
-                recordImages(input.messageId, {original:[], described:[], skipped,
-                  reasons:Object.fromEntries(skipped.map(n => [n,reason]))});
-              }
-              const notice = sendImageStatus(hint);
-              if (!textInput) { await notice; return; }
-              void notice.catch(() => { if (!signal.aborted) ctx.logger.warn('Discord 附件提示发送失败'); });
-            }
-            if (images.length) {
-              const busy = activeImages >= 3;
-              if (!busy) activeImages++;
-              let recognition;
-              try {
-                recognition = await imageNote({ctx, account:run.account, channel:packet.d.channel_id,
-                  input:batchQuestion ? {...input, text:batchQuestion} : input, images, attachments:packet.d.attachments, sendAttachmentNotice:text => sendImageStatus(text, 'size'),
-                  onPrepared:routes => recordImages(input.messageId, routes),
-                  model:current.imageModel, direct, limitMiB, reasoning:current.imageReasoning, timeoutSeconds:current.imageTimeout, signal, busy, download:downloadImage,
-                  startTyping: () => startImageTyping(client.rest, packet.d.channel_id, signal)});
-              } finally { if (!busy) activeImages--; }
-              if (recognition.skippedAll && !textInput) return;
-              if (recognition.retryable) {
-                // Keep this ID free in the host so a replay can submit the completed observation.
-                await sendImageStatus(recognition.note);
-                return;
-              }
-              if (recognition.native) {
-                input.images = recognition.native.map(p => p.image);
-                const question = textInput?.text || '';
-                input.text = [question, recognition.note].filter(Boolean).join('\n');
-                if (current.imageModel && !nativeQuestions.has(input.messageId)) {
-                  fallbackContext = {numbers:recognition.native.map(p => p.number), question:batchQuestion || question};
-                  nativeQuestions.set(input.messageId, fallbackContext);
-                }
-              } else input.text += '\n' + (recognition.note.startsWith('【图片转述】') ? recognition.note : '【Discord 图片】' + recognition.note);
-            }
-            signal.throwIfAborted();
-            return true;
-          },
-          cleanup() {
-            spokenInputs.delete(input.messageId);
-            if (fallbackContext && nativeQuestions.get(input.messageId) === fallbackContext) nativeQuestions.delete(input.messageId);
-          },
-          async finished(result) {
-            if (input.images && result.status === 'generation_failed' && !result.duplicate && !signal.aborted) {
-              failedOriginals(input.messageId, '主模型未能完成本轮回复，请稍后重发。');
-              await sendImageStatus(current.imageModel ? '本次主模型未能完成看图，请稍后重发或切到「始终转述」。'
-                : '本次主模型未能完成看图。可选择辅助识图模型，以便主模型明确不支持图片时转述。');
-            }
-            if (result.status !== 'sent' && !signal.aborted)
-              ctx.logger.warn('Discord 消息未完成', { messageId: input.messageId, status: result.status });
-          }
-        }, mode, config.dmQuietMs);
+        social.observe(packet.d);
+        const item = messageItem(packet.d);
+        if (!item) return;
+        if (item.control) return item.control();
+        const mode = item.guild ? (config.channelMerge ? 'live' : 'single') : (config.dmDebounce ? 'quiet' : 'single');
+        run.turns.add(item, mode, item.guild ? config.channelWaitMs : config.dmQuietMs);
+      } else if (packet.t === 'MESSAGE_UPDATE' || packet.t === 'MESSAGE_DELETE') {
+        const data = packet.d;
+        autonomy.changed(data.channel_id,data.id);
+        social.revise(data.channel_id,data.id);
+        if (calls) { calls.forgetPicture(data.channel_id,data.id); calls.cancelText(data.channel_id,data.id); }
+        run.turns.revise(data.id, data.channel_id, data.guild_id, packet.t === 'MESSAGE_UPDATE' ? data : undefined);
+      } else if (packet.t === 'MESSAGE_DELETE_BULK') {
+        for (const id of packet.d.ids) {
+          autonomy.changed(packet.d.channel_id,id);
+          social.revise(packet.d.channel_id,id);
+          if (calls) { calls.forgetPicture(packet.d.channel_id,id); calls.cancelText(packet.d.channel_id,id); }
+          run.turns.revise(id, packet.d.channel_id, packet.d.guild_id);
+        }
       }
+    }
+    function messageItem(data) {
+      if (data.guild_id && config.pausedRoutes.includes(run.account + ':' + data.channel_id)) return;
+      const listed = current.channels.includes(data.channel_id);
+      const checkParent = Boolean(data.guild_id && !listed && current.inheritThreads);
+      // Reserve the peer queue before looking up a thread. Inherited routes are
+      // checked inside submit, before sending hints, reading images or calling receive.
+      const voice = data.guild_id === undefined && Boolean(data.flags & (1 << 13));
+      const supported = voice ? [] : imageAttachments(data);
+      const direct = current.imageMode === 'auto' && run.handle.supportsImageInput === true;
+      const canRead = current.imageMode !== 'off' && (direct || Boolean(current.imageModel));
+      const limitMiB = direct && !current.imageModel ? hostImageLimitMiB : imageLimitFor(config.imageLimitsMiB, current.imageModel);
+      const mediaSettings = config;
+      if ((voice || supported.length) && expiredImage(data.id)) return;
+      const hint = voice ? '' : supported.length && current.imageMode === 'auto' && !canRead
+        ? '当前宿主需要辅助模型转述图片。请选择图片识别模型，或升级至 WhaleLife v0.1.5 后重发。'
+        : attachmentHint(data.attachments, supported, canRead);
+      const textInput = incoming(data, run.account, config, '', listed || checkParent);
+      if (!voice && !textInput && !supported.length && !hint) return;
+      const input = textInput ?? incoming(data, run.account, config, voice ? '语音留言' : '请看看这张图。', listed || checkParent);
+      if (!input) return;
+      const sendImageStatus = (text, kind = 'status') => deliver(client.rest, {account: run.account, peer: input.peer, text,
+        replyTo: input.messageId, deliveryId: 'discord-image-' + kind + ':' + input.messageId}, current, run.account, signal, client.channels);
+      const command = data.content.trim();
+      if (calls && input.peer === 'dm:'+current.owner && data.type === 0 && !data.attachments?.length && !data.sticker_items?.length &&
+          ['鲸鲸通话','鲸鲸组队通话','鲸鲸挂断'].includes(command)) {
+        return {control:async () => {
+          const answer = await calls.control(input,command);
+          if (answer && !signal.aborted) await sendImageStatus(answer,'call');
+        }};
+      }
+      if (run.handle.supportsSenderProfile !== true) delete input.senderProfile;
+      let fallbackContext, stopTyping;
+      const startTyping = (immediate = true) => {
+        if (config.typing) stopTyping ??= indicate(data.channel_id, immediate);
+      };
+      const route = {guild:data.guild_id};
+      return {input, channel:data.channel_id, guild:data.guild_id, question:textInput?.text || '',
+        ...(((data.guild_id && config.customEmojis) || config.social.stickers) && {admitted(id) { route.sessionId = id; }}),
+        edit(patch) {
+          if (patch.author && patch.author.id !== data.author.id) return;
+          if (patch.edited_timestamp && data.edited_timestamp &&
+              Date.parse(patch.edited_timestamp) < Date.parse(data.edited_timestamp)) return;
+          const changedText = typeof patch.content === 'string' && patch.content !== data.content;
+          const changedFiles = Array.isArray(patch.attachments) &&
+            !isDeepStrictEqual(patch.attachments.map(file=>file.id),(data.attachments ?? []).map(file=>file.id));
+          if (!changedText && !changedFiles) return;
+          const next = messageItem({...data,
+            ...(changedText && {content:patch.content}),
+            ...(Array.isArray(patch.mentions) && {mentions:patch.mentions}),
+            ...(Array.isArray(patch.attachments) && {attachments:patch.attachments}),
+            edited_timestamp:patch.edited_timestamp ?? data.edited_timestamp});
+          // An edit can cancel a turn, never trigger a new call command.
+          return next?.input ? next : null;
+        },
+        async prepare(batchQuestion) {
+          signal.throwIfAborted();
+          if (data.guild_id && config.pausedRoutes.includes(run.account + ':' + data.channel_id)) return;
+          if (checkParent) {
+            const allowed = await allowedChannel(current, data.guild_id, data.channel_id, client.channels);
+            if (!allowed || signal.aborted) return;
+          }
+          const resolved = mediaSettings.lookupReplies && config.lookupReplies && data.type === 19 ? await resolveReply(data,run.account,client.rest,signal) : data;
+          signal.throwIfAborted();
+          if (resolved !== data) {
+            const updated = incoming(resolved,run.account,mediaSettings,voice ? '语音留言' : '请看看这张图。',true);
+            if (updated) {
+              if (textInput && batchQuestion) batchQuestion = batchQuestion.replace(input.text,()=>updated.text);
+              input.text = updated.text;
+            }
+          }
+          if (voice) {
+            const model = current.voiceMode === 'direct' ? current.listeningModel : current.sttModel;
+            if (model) startTyping();
+            try {
+              const result = await readVoice(ctx, {mode:current.voiceMode, model, account:run.account,
+                channel:data.channel_id, messageId:input.messageId, attachment:data.attachments?.[0], signal, download:downloadImage});
+              const label = result.mode === 'direct' ? '【原声听取】' : '【语音转写】';
+              const spoken = incoming({...resolved, content:[data.content.trim(), label+result.text].filter(Boolean).join('\n')},
+                run.account, mediaSettings).text;
+              if (spoken.length > 16000) throw new VoiceNotice('这条语音和附带文字太长，请分条重发。');
+              input.text = spoken;
+              if (current.ttsModel) spokenInputs.add(input.messageId);
+            } catch (error) {
+              signal.throwIfAborted();
+              await sendImageStatus(error instanceof VoiceNotice ? error.message : '未能读取语音，请重新发送。', 'voice');
+              if (!textInput) return;
+            }
+          }
+          if (hint) {
+            if (!canRead && supported.length) {
+              const skipped = data.attachments.flatMap((file,i) => supported.includes(file) ? [i+1] : []);
+              const reason = current.imageMode === 'off' ? '图片识别已关闭。' : '当前宿主需要配置辅助识图模型。';
+              recordImages(input.messageId, {original:[], described:[], skipped,
+                reasons:Object.fromEntries(skipped.map(n => [n,reason]))});
+            }
+            const notice = sendImageStatus(hint);
+            if (!textInput) { await notice; return; }
+            void notice.catch(() => { if (!signal.aborted) ctx.logger.warn('Discord 附件提示发送失败'); });
+          }
+          const {images,attachments,caption} = canRead && !voice && !expiredImage(data.id)
+            ? messagePictures(resolved,run.account,{
+              stickers:mediaSettings.stickers && config.stickers,
+              quoteImages:mediaSettings.quoteImages && config.quoteImages
+            }) : {images:[]};
+          if (images.length) {
+            const question = [textInput ? input.text : '',caption].filter(Boolean).join('\n');
+            const observation = [batchQuestion || input.text,caption].filter(Boolean).join('\n');
+            if (caption) input.text += '\n'+caption;
+            const busy = activeImages >= 3;
+            if (!busy) activeImages++;
+            let recognition;
+            try {
+              recognition = await imageNote({ctx, account:run.account, channel:data.channel_id,
+                input:{...input,text:observation}, images, attachments, sendAttachmentNotice:text => sendImageStatus(text, 'size'),
+                onPrepared:routes => recordImages(input.messageId, routes),
+                model:current.imageModel, direct, limitMiB, reasoning:current.imageReasoning, timeoutSeconds:current.imageTimeout, signal, busy, download:downloadImage,
+                startTyping});
+            } finally { if (!busy) activeImages--; }
+            if (recognition.skippedAll && !textInput) return;
+            if (recognition.retryable) {
+              // Keep this ID free in the host so a replay can submit the completed observation.
+              await sendImageStatus(recognition.note);
+              return;
+            }
+            if (recognition.native) {
+              input.images = recognition.native.map(p => p.image);
+              input.text = [question, recognition.note].filter(Boolean).join('\n');
+              if (current.imageModel && !nativeQuestions.has(input.messageId)) {
+                fallbackContext = {numbers:recognition.native.map(p => p.number), question:observation};
+                nativeQuestions.set(input.messageId, fallbackContext);
+              }
+            } else input.text += '\n' + (recognition.note.startsWith('【图片转述】') ? recognition.note : '【Discord 图片】' + recognition.note);
+          }
+          signal.throwIfAborted();
+          const isDM=input.peer==='dm:'+current.owner;
+          if (isDM && social.bridge) privateInputs.set(input.messageId,input.text);
+          const extra=[social.takeFeedback(input.peer,input.sender),isDM && social.bridge?.take('dm')].filter(Boolean).join('\n');
+          if (extra && input.text.length+extra.length<16000) input.text=extra+'\n'+input.text;
+          startTyping(false);
+          if (!spokenInputs.has(input.messageId)) run.references.set(input,route);
+          return true;
+        },
+        cleanup() {
+          stopTyping?.();
+          privateInputs.delete(input.messageId);
+          run.references.delete(input);
+          spokenInputs.delete(input.messageId);
+          if (fallbackContext && nativeQuestions.get(input.messageId) === fallbackContext) nativeQuestions.delete(input.messageId);
+        },
+        async finished(result) {
+          if (input.peer==='dm:'+current.owner && result.status==='sent' && !result.duplicate && !signal.aborted)
+            autonomy.remember(data.channel_id,input.messageId,result.sessionId);
+          if (input.images && result.status === 'generation_failed' && !result.duplicate && !signal.aborted) {
+            failedOriginals(input.messageId, '主模型未能完成本轮回复，请稍后重发。');
+            await sendImageStatus(current.imageModel ? '本次主模型未能完成看图，请稍后重发或切到「始终转述」。'
+              : '本次主模型未能完成看图。可选择辅助识图模型，以便主模型明确不支持图片时转述。');
+          }
+          if (result.status !== 'sent' && !signal.aborted)
+            ctx.logger.warn('Discord 消息未完成', { messageId: input.messageId, status: result.status });
+        }
+      };
     }
     client.on(Events.Raw, packet => {
       void dispatch(packet).catch(error => {
@@ -430,7 +622,8 @@ export async function startPlugin(ctx, makeClient, downloadImage = fetch, callDr
     catch { return []; }
   }
   const connectionState = () => ({
-    status: [status, active?.commandNotice, active?.voiceCommandNotice].filter(Boolean).join(' · '), lastError,
+    status: [status, active?.social?.notice(), active?.commandNotice, active?.voiceCommandNotice].filter(Boolean).join(' · '), lastError,
+    ...(active?.deliveries.length && {deliveries:active.deliveries}),
     ...(config.callChannel && {voiceDiagnostics:{rooms:roomChecks(), ...active?.calls?.diagnostics()}}),
     online: status === '已连接', enabled: config.enabled,
     ...(active?.imageReport && {imageReport: {
@@ -442,6 +635,10 @@ export async function startPlugin(ctx, makeClient, downloadImage = fetch, callDr
   });
   setupPage(ctx, {
     connectionState,
+    checkAutonomy: revision=>serial(async()=>{
+      if (config.revision!==revision) return '配置已变更，请刷新设置。';
+      return autonomy.check();
+    }),
     voiceRooms(value) {
       const result = voiceRooms(value);
       return result.online ? result : {online:false, rooms:[]};
@@ -452,7 +649,7 @@ export async function startPlugin(ctx, makeClient, downloadImage = fetch, callDr
       if (voice.length > 256 || /[\x00-\x1f]/.test(voice)) throw new VoiceNotice('请检查音色 ID。');
       return synthesizeReply(ctx,model,voice,'你好，今天想聊点什么？',AbortSignal.any([ctx.signal,signal]));
     },
-    state: () => ({ config, ...connectionState(), personas: ctx.personas.list(), ttsModels:ctx.models.list('tts'), speechModels:ctx.models.list('stt'), listeningModels:ctx.models.list('chat').filter(m => m.callable && acceptsVoice(m)), imageModels: ctx.models.list('chat').filter(m => m.callable) }),
+    state: () => ({ config, autonomyStatus:autonomy.status(), ...connectionState(), personas: ctx.personas.list(), ttsModels:ctx.models.list('tts'), speechModels:ctx.models.list('stt'), listeningModels:ctx.models.list('chat').filter(m => m.callable && acceptsVoice(m)), imageModels: ctx.models.list('chat').filter(m => m.callable) }),
     reconnect: revision => serial(async () => {
       if (revision !== config.revision) throw Error('配置已变更，请刷新后再连接。');
       if (!config.enabled) throw Error('请先启用并保存 Discord 连接。');
@@ -462,23 +659,30 @@ export async function startPlugin(ctx, makeClient, downloadImage = fetch, callDr
     save: (revision, fields) => serial(async () => {
       if (revision !== config.revision) throw Error('配置已变更，请刷新后再保存。');
       const next = validate({ ...fields, imageLimitsMiB:config.imageLimitsMiB, pausedRoutes: config.pausedRoutes, token: fields.token || config.token, revision: randomUUID() });
+      if (next.callInterrupt === 'auto' && !ctx.models.list('chat').some(m=>m.callable && m.id === next.callJudge))
+        throw Error('请在「社交与陪伴 → 语音陪伴」选择已启用的判断模型。');
       if (next.ttsModel) synthesisConnection(ctx,next.ttsModel);
       if (next.voiceMode === 'direct') listeningConnection(ctx,next.listeningModel);
       else if (next.sttModel) speechConnection(ctx,next.sttModel);
       if (next.imageMode !== 'off' && next.imageModel && !ctx.models.list('chat').some(m => m.id === next.imageModel && m.callable))
         throw Error('请选择已启用、支持图像输入的对话模型。');
       const persona = ctx.personas.list().find(p => p.id === next.persona);
-      if (next.callOnName && !persona?.name?.trim() && !callAliases(next.callAliases).length)
+      if ((next.callOnName || next.social.quietCall) && !persona?.name?.trim() && !callAliases(next.callAliases).length)
         throw Error('当前人格缺少名字，请先在「语音 → 通话互动」填写通话昵称。');
       if (!persona) throw Error('请选择已存在的人格。');
-      // Timing changes take effect on new arrivals without cancelling an in-flight message.
-      const policyKeys = ['dmQuietMs','dmDebounce','channelMerge','bubbles'];
+      // Read these settings on the next message or playback without disconnecting active calls.
+      const policyKeys = ['dmQuietMs','dmDebounce','channelMerge','bubbles','typing','reactions','customEmojis','channelWaitMs','callNoiseFilter','callVolume','callJudge','callInterrupt','callPauseMs','callTopicSeconds','stickers','lookupReplies','quoteImages'];
       const policyChanged = policyKeys.some(key => next[key] !== config[key]);
       const reconnect = !policyChanged || Object.keys(next).some(key => key !== 'revision' && !policyKeys.includes(key)
         && !isDeepStrictEqual(next[key], config[key]));
       await ctx.config.save('config.json', next);
+      const topicChanged = next.callTopicSeconds !== config.callTopicSeconds;
       config = next;
       if (reconnect) await restart();
+      else {
+        if (topicChanged) active?.calls?.topicSettingsChanged();
+        autonomy.refresh();
+      }
     }),
     saveImageLimit: (revision, model, limitMiB) => serial(async () => {
       if (revision !== config.revision) throw Error('配置已变更，请刷新后再保存。');
@@ -498,6 +702,8 @@ export async function startPlugin(ctx, makeClient, downloadImage = fetch, callDr
       if (!form.old) throw Error('请先查看当前绑定。');
       if (action === 'bind' && (form.target !== await ctx.sessions.current() || form.target.startsWith('ch_')))
         throw Error('请选择独立的网页会话，再重新预览。');
+      autonomy.reset();
+      active.social.rebound();
       return active.handle.rebind(peer, { expectedSessionId: form.old, ...(action === 'bind' && { sessionId: form.target }) });
     })
   });

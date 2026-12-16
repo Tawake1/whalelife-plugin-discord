@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { attachmentHint, imageAttachments, imageNote } from '../images.mjs';
+import { attachmentHint, imageAttachments, messagePictures, imageNote } from '../images.mjs';
 import { incoming } from '../transport.mjs';
 
 const channel = '100000000000000001', account = '100000000000000002', id = '100000000000000003';
@@ -397,4 +397,46 @@ test('逐图保留跳过原因和附件编号，隐藏原始错误和识图输�
   assert.match(report.reasons[5], /下载失败/);
   assert.match(report.reasons[6], /下载超时/);
   assert.doesNotMatch(JSON.stringify(report),/private-test|https:|base64/);
+});
+
+test('贴纸仅从固定 Discord 地址读取，保留直接看图与重投校验',async()=>{
+  const f=fixture();
+  const items=[1,2,4].map(format_type=>({id,format_type,name:'挥手',url:'https://not-discord.invalid/x'}));
+  const pictures=messagePictures({sticker_items:items},account,{});
+  const call=()=>imageNote({...f.args,...pictures,direct:true});
+  assert.equal((await call()).native.length,3);
+  assert.equal((await call()).native.length,3);
+  assert.deepEqual(f.requests.slice(0,3).map(item=>item.url.href),[
+    'https://cdn.discordapp.com/stickers/'+id+'.png',
+    'https://cdn.discordapp.com/stickers/'+id+'.png',
+    'https://media.discordapp.net/stickers/'+id+'.gif?format=png']);
+  assert.equal(f.requests.length,6);
+  assert.ok(f.requests.every(item=>item.options.redirect==='error' && item.options.credentials==='omit'));
+  assert.equal(messagePictures({sticker_items:items},account,{stickers:false}).images.length,0);
+  assert.equal(messagePictures({sticker_items:[{id,name:'跳',format_type:3}]},account,{}).images.length,0);
+});
+
+test('引用图片需要开启开关且作者和位置合法，跳过剧透，图号区分当前与原文',()=>{
+  const data={channel_id:channel,id:owner,type:19,author:{id:owner},attachments:[attachment],
+    message_reference:{channel_id:channel,message_id:id},
+    referenced_message:{id,channel_id:channel,author:{id:account},attachments:[attachment,{...attachment,filename:'SPOILER_1.png'}]}};
+  assert.equal(messagePictures(data,account,{}).images.length,1);
+  const read=packet=>messagePictures(packet,account,{quoteImages:true});
+  assert.equal(read(data).images.length,2);
+  assert.match(read(data).caption,/图2为引用原文的图片/);
+  for(const change of [{author:{id:channel}},{id:owner},{channel_id:owner}])
+    assert.equal(read({...data,referenced_message:{...data.referenced_message,...change}}).images.length,1);
+});
+
+test('贴纸下载失败、图片头不符或过大时安静退回名称，不丢弃当前发言',async()=>{
+  for(const download of [async()=>new Response('error',{status:404}),async()=>new Response('GIF89a'),
+    async()=>new Response(png,{headers:{'content-length':'99999999'}})]){
+    const f=fixture();
+    const pictures=messagePictures({sticker_items:[{id,name:'眨眼',format_type:1}]},account,{});
+    const result=await imageNote({...f.args,...pictures,download});
+    assert.equal(result.retryable,false);
+    assert.equal(result.skippedAll,true);
+    assert.match(result.note,/画面不可用/);
+    assert.equal(f.calls.length,0);
+  }
 });

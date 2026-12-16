@@ -38,7 +38,8 @@ export async function recordSpeech(stream, signal) {
 }
 
 // Decode incrementally. The Discord player consumes 48 kHz signed stereo PCM with backpressure.
-export async function* playbackPcm(mp3, signal) {
+export async function* playbackPcm(mp3, signal, volume = 100) {
+  const scale = 32768 * (volume / 100);
   const decoder = new MPEGDecoder();
   await decoder.ready;
   let frames = 0;
@@ -57,7 +58,7 @@ export async function* playbackPcm(mp3, signal) {
         for (let ch=0;ch<2;ch++) {
           const data = channelData[ch] ?? channelData[0];
           const value = data[left]+(data[right]-data[left])*(at-left);
-          out.writeInt16LE(Math.max(-32768,Math.min(32767,Math.round(value*32768))),4*i+2*ch);
+          out.writeInt16LE(Math.max(-32768,Math.min(32767,Math.round(value*scale))),4*i+2*ch);
         }
       }
       yield out;

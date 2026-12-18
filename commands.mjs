@@ -3,6 +3,7 @@
  */
 import { ApplicationCommandOptionType, ApplicationCommandType, InteractionResponseType,
   InteractionType, MessageFlags, PermissionFlagsBits, Routes } from 'discord.js';
+import { notice } from './locale.mjs';
 import { allowedChannel, snowflake } from './transport.mjs';
 
 const subcommands = [
@@ -27,9 +28,18 @@ export const voiceCommand = {
   ]
 };
 
-export async function registerCommand(rest, account, signal, command = definition, create = true) {
+// Discord presents localized slash names, but dispatches canonical names to the bot.
+const english = text => ({'en-US':notice(text,'en'),'en-GB':notice(text,'en')});
+for (const command of [definition,voiceCommand]) {
+  for (const item of [command,...command.options]) {
+    item.description_localizations=english(item.description);
+    if (command===voiceCommand) item.name_localizations=english(item.name);
+  }
+}
+
+export async function registerCommand(rest, account, signal, command = definition, create = true, localizationFailed) {
   const route = Routes.applicationCommands(account);
-  const existing = (await rest.get(route, { signal })).find(
+  const existing = (await rest.get(route, { signal, query:new URLSearchParams({with_localizations:'true'}) })).find(
     item => item.name === command.name && item.type === command.type);
   if (existing) {
     const matches = existing.description === command.description &&
@@ -39,6 +49,31 @@ export async function registerCommand(rest, account, signal, command = definitio
     if (!matches) {
       if (!create) return;
       throw Error('此 Bot 已有其他用途的 /' + command.name + ' 命令');
+    }
+    // Upgrade only our matching command. Keep other locales and never replace an
+    // existing custom translation. Skip updates when calls are disabled.
+    if (create && rest.patch && snowflake(existing.id)) {
+      let changed=false;
+      function translated(item,expected) {
+        const patch={};
+        for (const key of ['name_localizations','description_localizations']) {
+          if (!expected[key]) continue;
+          patch[key]={...expected[key],...item[key]};
+          if (!item[key]?.['en-US'] || !item[key]?.['en-GB']) changed=true;
+        }
+        return patch;
+      }
+      const body=translated(existing,command);
+      body.options=existing.options.map(item=>({...item,...translated(item,command.options.find(o=>o.name===item.name))}));
+      if (changed) {
+        try { await rest.patch(Routes.applicationCommand(account,existing.id),{body,signal}); }
+        catch (error) {
+          // A localized name may conflict with another command. Keep the existing ID usable.
+          signal.throwIfAborted();
+          if (!localizationFailed) throw error;
+          localizationFailed(error);
+        }
+      }
     }
     return existing.id;
   }
@@ -99,6 +134,6 @@ export async function handleCommand(event, { rest, commandId, voiceCommandId, ca
   // A leave command can cancel a connecting call without waiting for the voice handshake.
   const result = await (voice ? execute() : serial(execute));
   if (result) await rest.patch(Routes.webhookMessage(account, event.token), {
-    auth: false, signal, body: { content: result, allowed_mentions: { parse: [] } }
+    auth: false, signal, body: { content: notice(result,getConfig().language), allowed_mentions: { parse: [] } }
   });
 }

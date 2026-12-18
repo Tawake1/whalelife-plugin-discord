@@ -20,6 +20,21 @@ export function validImageLimit(value) {
 export function imageLimitFor(limits, model) {
   return limits && Object.hasOwn(limits, model) && validImageLimit(limits[model]) ? limits[model] : defaultImageLimitMiB;
 }
+// ModelChoice doesn't advertise a byte limit. Recognize only the provider's own
+// endpoint + exact model ID. Display names and compatible gateways prove nothing.
+const largerInputs = new Set(['gpt-4o','gpt-4o-mini','gpt-4.1','gpt-4.1-mini','gpt-4.1-nano']);
+export function effectiveImageLimit(config, models, id) {
+  const limits = config.imageLimitsMiB;
+  if (!id || config.autoImageLimits !== true || Object.hasOwn(limits ?? {},id)) return imageLimitFor(limits,id);
+  try {
+    const c = models.connection(id);
+    if (c.type === 'chat' && c.protocol === 'openai-compatible' &&
+        ['https://api.openai.com/v1','https://api.openai.com/v1/'].includes(c.base_url) &&
+        largerInputs.has(c.model)) return 4;
+  } catch { /* Model unavailable. No network probe, keep the conservative cap. */ }
+  return defaultImageLimitMiB;
+}
+
 const pngHeader = Buffer.from('89504e470d0a1a0a','hex');
 const jpegHeader = Buffer.from('ffd8ff','hex');
 const riffHeader = Buffer.from('RIFF');
@@ -130,7 +145,7 @@ async function discordImage(attachment, channel, signal, download, limit) {
 }
 
 // Each entry retains the Discord attachment position even when other images go directly to the host.
-export async function describePictures(ctx, {model, reasoning, timeoutSeconds, signal}, question, pictures) {
+export async function describePictures(ctx, {model, reasoning, timeoutSeconds, signal, checkAccess}, question, pictures) {
   const content = [{type:'text', text:question || '请描述这些图片。'}];
   for (const {number, image} of pictures) {
     const url = 'data:' + image.mimeType + ';base64,' + Buffer.from(image.data).toString('base64');
@@ -143,6 +158,7 @@ export async function describePictures(ctx, {model, reasoning, timeoutSeconds, s
   const chat = observationClient(ctx, model, reasoning);
   for (const budget of [2000, 4000]) {
     signal.throwIfAborted();
+    checkAccess?.();
     const timeout = AbortSignal.any([signal, AbortSignal.timeout(timeoutSeconds * 1000)]);
     const reply = await chat({messages, max_tokens:budget, signal:timeout});
     timeout.throwIfAborted();
@@ -159,10 +175,10 @@ export async function describePictures(ctx, {model, reasoning, timeoutSeconds, s
 }
 
 // Successful observations must stay identical across redelivery because the host deduplicates by message ID.
-export async function imageNote({ ctx, account, channel, input, images, attachments = images, sendAttachmentNotice, onPrepared, model, direct = false, reasoning = 'model', timeoutSeconds = 120, limitMiB = defaultImageLimitMiB, signal, busy = false, download = fetch, startTyping }) {
+export async function imageNote({ ctx, account, channel, input, images, attachments = images, sendAttachmentNotice, onPrepared, model, direct = false, reasoning = 'model', timeoutSeconds = 120, limitMiB = defaultImageLimitMiB, signal, busy = false, download = fetch, startTyping, checkAccess, temporary = false }) {
   const limit = Math.floor(limitMiB * 1024 * 1024);
   const file = 'image-receipts/' + account + '/' + channel + '/' + input.messageId + '.json';
-  const previous = await ctx.config.read(file);
+  const previous = temporary ? {} : await ctx.config.read(file);
   signal.throwIfAborted();
   const native = [];
   const forDescription = [];
@@ -186,6 +202,7 @@ export async function imageNote({ ctx, account, channel, input, images, attachme
       const timeout = AbortSignal.any([signal, AbortSignal.timeout(60000)]);
       try {
         for (const {number, digest} of previous.direct) {
+          checkAccess?.();
           const image = await discordImage(attachments[number - 1], channel, timeout, download, limit);
           if (image.data.length > hostImageLimitMiB * 1024 * 1024 ||
               createHash('sha256').update(image.data).digest('hex') !== digest) throw Error('image changed');
@@ -243,6 +260,7 @@ export async function imageNote({ ctx, account, channel, input, images, attachme
         stage = '下载图' + number;
         try {
           timeout.throwIfAborted();
+          checkAccess?.();
           const image = await discordImage(attachment, channel, timeout, download, limit);
           timeout.throwIfAborted();
           format.detected_type = image.mimeType;
@@ -275,7 +293,7 @@ export async function imageNote({ ctx, account, channel, input, images, attachme
         else state = 'skipped';
       } else {
         stage = '识图模型';
-        const observed = await describePictures(ctx, {model, reasoning, timeoutSeconds, signal}, input.text, forDescription);
+        const observed = await describePictures(ctx, {model, reasoning, timeoutSeconds, signal, checkAccess}, input.text, forDescription);
         note = observed.note;
         finishReason = observed.finishReason;
         state = observed.state;
@@ -360,7 +378,8 @@ export async function imageNote({ ctx, account, channel, input, images, attachme
     record.attachmentNotice = notices.join('\n');
     record.noticeSent = (previous.attachmentNotice ?? previous.sizeNotice) === record.attachmentNotice && previous.noticeSent === true;
   }
-  await ctx.config.save(file, record);
+  checkAccess?.();
+  if (!temporary) await ctx.config.save(file, record);
   signal.throwIfAborted();
   if (onPrepared) {
     const original = native.map(p => p.number);

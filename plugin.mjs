@@ -1,6 +1,7 @@
 /*! Copyright (c) 2026 WhaleLife Discord plugin contributors.
  * SPDX-License-Identifier: AGPL-3.0-only. See LICENSE-ADDITIONAL.
  */
+import { callTools, supportsCallTools } from './call-tools.mjs';
 import { connectAutonomy } from './autonomy.mjs';
 import { ownerActivity } from './presence.mjs';
 import { createSocial, socialDefaults, stickerGuide, validateSocial } from './social.mjs';
@@ -10,7 +11,7 @@ import { randomUUID } from 'node:crypto';
 import { ChannelType, Events, PermissionFlagsBits } from 'discord.js';
 import { allowedChannel, deliver, incoming, resolveReply, snowflake, typingIndicators } from './transport.mjs';
 import { registerCommand, handleCommand, voiceCommand } from './commands.mjs';
-import { attachmentHint, describePictures, hostImageLimitMiB, imageAttachments, imageLimitFor, imageNote, messagePictures, maxImageLimitMiB, validImageLimit } from './images.mjs';
+import { attachmentHint, describePictures, hostImageLimitMiB, imageAttachments, effectiveImageLimit, imageNote, messagePictures, maxImageLimitMiB, validImageLimit } from './images.mjs';
 import { expiredImage, scheduleReceiptCleanup } from './receipts.mjs';
 import { incomingTurns, defaultQuietMs, minQuietMs, maxQuietMs } from './incoming-turns.mjs';
 import { acceptsVoice, listeningConnection, synthesisConnection, synthesizeReply, speechConnection, readVoice, VoiceNotice } from './voice.mjs';
@@ -20,8 +21,36 @@ import { callGuestIds, createCalls } from './calls.mjs';
 import { bubbleDefaults, validateBubbles } from './bubbles.mjs';
 import { validateDialogue } from './call-dialogue.mjs';
 import { setupPage } from './settings.mjs';
+import { notice } from './locale.mjs';
+import { liveSetting } from './settings-theme.mjs';
 
-const defaults = { social:socialDefaults, callTopicSeconds:0, stickers:true, lookupReplies:true, quoteImages:false, callPauseMs:2400, callInterrupt:'explicit', callJudge:'', callVolume:100, callNoiseFilter:'balanced', channelWaitMs:0, customEmojis:true, typing:true, reactions:true, bubbles:bubbleDefaults, enabled: false, callChannel:'', callGuest:'', callOnName:false, callAliases:'', finishReplyOnJoin:false, ttsModel:'', ttsVoice:'', voiceMode:'stt', listeningModel:'', sttModel:'', dmDebounce:true, dmQuietMs:defaultQuietMs, channelMerge:true, token: '', owner: '', channels: [], pausedRoutes: [], inheritThreads: false, replyIntent: false, imageReasoning: 'auto', imageTimeout: 120, imageModel: '', imageMode: 'auto', imageLimitsMiB: {}, persona: 'whale', revision: '' };
+// The settings picker uses gateway metadata only. Never fetch messages or join a thread.
+export function channelChoices(client) {
+  const rows = [];
+  const {GuildText, GuildAnnouncement, GuildVoice, AnnouncementThread, PublicThread, PrivateThread} = ChannelType;
+  for (const [id,channel] of client.channels.cache) {
+    const {type,guild} = channel;
+    if (!guild?.available || !snowflake(id) || !snowflake(guild.id) || !channel.name) continue;
+    const thread = [AnnouncementThread,PublicThread,PrivateThread].includes(type);
+    if (!thread && ![GuildText,GuildAnnouncement,GuildVoice].includes(type)) continue;
+    if (thread && (channel.archived || (type === PrivateThread && !channel.joined))) continue;
+    const permissions = channel.permissionsFor?.(client.user);
+    if (!permissions?.has(PermissionFlagsBits.ViewChannel)) continue;
+    const voice = type === GuildVoice;
+    const flags = PermissionFlagsBits;
+    const checks = voice ? {连接:flags.Connect,说话:flags.Speak} :
+      {发送消息:thread ? flags.SendMessagesInThreads : flags.SendMessages,读取历史:flags.ReadMessageHistory};
+    const access = {查看频道:true};
+    for (const [name,flag] of Object.entries(checks)) access[name] = permissions.has(flag);
+    rows.push({id,serverId:guild.id,server:guild.name,name:channel.name,
+      kind:voice ? 'voice' : thread ? 'thread' : 'text',
+      ...(thread && snowflake(channel.parentId) ? {parentId:channel.parentId} : {}),
+      permissions:access,allowed:voice ? access.连接 && access.说话 : access.发送消息});
+  }
+  return rows;
+}
+
+const defaults = { language:'zh-CN', social:socialDefaults, callTopicSeconds:0, stickers:true, lookupReplies:true, quoteImages:false, callPauseMs:2400, callInterrupt:'explicit', callJudge:'', callVolume:100, callNoiseFilter:'balanced', channelWaitMs:0, customEmojis:true, typing:true, reactions:true, bubbles:bubbleDefaults, enabled: false, callChannel:'', callGuest:'', callOnName:false, callAliases:'', finishReplyOnJoin:false, ttsModel:'', ttsVoice:'', voiceMode:'stt', listeningModel:'', sttModel:'', dmDebounce:true, dmQuietMs:defaultQuietMs, channelMerge:true, token: '', owner: '', channels: [], pausedRoutes: [], inheritThreads: false, replyIntent: false, imageReasoning: 'auto', imageTimeout: 120, imageModel: '', imageMode: 'auto', imageLimitsMiB: {}, persona: 'whale', revision: '' };
 
 export function validate(config) {
   if (typeof config.enabled !== 'boolean' || typeof config.persona !== 'string' || !config.persona.trim() ||
@@ -85,23 +114,49 @@ function connectionCode(error) {
 }
 
 export function configFromSaved(saved) {
-  const fresh = Object.keys(saved).length === 0;
+  const fresh = Object.keys(saved).length === 0 || saved.setupPending === true;
   const legacyMode = saved.imageModel ? 'describe' : 'off';
-  const config = { ...defaults, imageMode:fresh ? 'auto' : legacyMode, ...saved };
+  const config = { ...defaults, autoImageLimits:false, imageMode:fresh ? 'auto' : legacyMode, ...saved };
+  delete config.setupPending;
+  config.language = saved.language === 'en' ? 'en' : 'zh-CN';
+  if (fresh) {
+    config.bubbles = { ...bubbleDefaults, scope:'dm', rule:'line', minMs:800, maxMs:1600 };
+    config.callOnName = true;
+    config.autoImageLimits = true;
+  }
   // Only first-time setup opts into sticker sending and reaction events.
   config.social = { ...socialDefaults, stickers:fresh, feedback:fresh, ...saved.social };
+  if (!config.social.naturalListening) config.social.callGestures=false;
   // Old connection-local timers never grant permission to a different plugin.
   delete config.social.dm;
   delete config.social.presence;
   return config;
 }
 
+// Use the same local compatibility checks as Save. Never return a connection
+// (which can contain credentials) or contact the speech provider here.
+export function voiceSuggestions(ctx, config, speech, synthesis) {
+  const only = (items, check) => {
+    const valid = items.filter(m => {
+      try { check(ctx,m.id); return true; } catch { return false; }
+    });
+    return valid.length === 1 ? valid[0].id : '';
+  };
+  return {
+    sttModel:config.sttModel ? '' : only(speech,speechConnection),
+    ttsModel:config.ttsModel ? '' : only(synthesis,synthesisConnection)
+  };
+}
+
 export async function startPlugin(ctx, makeClient, downloadImage = fetch, callDriver) {
-  let config = configFromSaved(await ctx.config.read());
+  const saved = await ctx.config.read();
+  let firstRun = !Object.keys(saved).length || saved.setupPending === true;
+  let config = configFromSaved(saved);
   let status = '未连接';
   let active;
   let retryTimer;
-  const autonomy=connectAutonomy(ctx,()=>status==='已连接' && active?.handle ? active : undefined,()=>config);
+  const online=()=>Boolean(active?.online && active.handle && !ctx.signal.aborted);
+  const autonomy=connectAutonomy(ctx,()=>online() ? active : undefined,()=>config);
   // Optional host reference. No new tool permissions or extra model request.
   ctx.sessions?.registerContextProvider?.(({channel, text, sessionId}) => {
     if (channel !== 'discord' || !active) return;
@@ -161,7 +216,7 @@ export async function startPlugin(ctx, makeClient, downloadImage = fetch, callDr
   function connect(attempt = 0) {
     if (!config.enabled) { status = '连接已关闭'; return; }
     const client = makeClient(config);
-    const run = { client, controller: new AbortController(), account: '', handle: null, deliveries: [], references:new Map() };
+    const run = { client, online:false, controller: new AbortController(), account: '', handle: null, deliveries: [], references:new Map() };
     active = run;
     let activeImages = 0;
     const nativeQuestions = new Map();
@@ -172,58 +227,78 @@ export async function startPlugin(ctx, makeClient, downloadImage = fetch, callDr
       if (!signal.aborted) ctx.logger.warn('Discord 来信处理未完成');
     });
     const current = config;
-    const social = run.social = createSocial({ctx,run,signal,config:()=>config,online:()=>status==='已连接'});
+    const social = run.social = createSocial({ctx,run,signal,config:()=>config,online});
     if (current.social.activity) run.activity=ownerActivity(client,current);
     const privateInputs=new Map();
     const calls = voiceChannelIds(current.callChannel).length > 0 && createCalls({ctx,client,config:current,signal,driver:callDriver,
+      onControl:autonomy.invitations.clear,
+      prepareTools:callTools({ctx,client,signal,config:()=>config,sessionFor:async peer=>(await run.handle.context(peer)).id}),
       interaction:()=>config, volume:()=>config.callVolume, noiseFilter:()=>config.callNoiseFilter,
-      bridge:social.bridge,activity:run.activity,considerMembers:social.considerMembers,
+      bridge:social.bridge,activity:run.activity,considerMembers:social.considerMembers,considerListening:social.considerListening,
       receive:async(input,options,picture,previous,reference)=>{
         if (run.handle.supportsSenderProfile !== true) delete input.senderProfile;
         try {
+          const original=input.text;
           if (picture) await attachCallPicture(input,picture,options.signal);
-          if (previous && previous.length+input.text.length<16000) input.text=previous+'\n'+input.text;
+          const context=reference && ctx.sessions?.registerContextProvider
+            ? await run.handle.context(input.peer) : undefined;
           options.signal.throwIfAborted();
-          if (reference && ctx.sessions?.registerContextProvider) {
-            const {id}=await run.handle.context(input.peer);
-            options.signal.throwIfAborted();
-            run.references.set(input,{reference,sessionId:id});
+          if (picture?.attached && (!picture.valid() || picture.controller.signal.aborted)) {
+            delete input.images;
+            nativeQuestions.delete(input.messageId);
+            input.text=original;
+            picture.attached=false;
+            picture.note='';
           }
+          if (previous && previous.length+input.text.length<16000) input.text=previous+'\n'+input.text;
+          if (context) run.references.set(input,{reference,sessionId:context.id});
           return await run.handle.receive(input,options);
         } finally {
           run.references.delete(input);
           nativeQuestions.delete(input.messageId);
         }
       },
-      notify:text=>deliver(client.rest,{account:run.account,peer:'dm:'+current.owner,text,deliveryId:randomUUID()},
+      notify:text=>deliver(client.rest,{account:run.account,peer:'dm:'+current.owner,text:notice(text,config.language),deliveryId:randomUUID()},
         current,run.account,signal,client.channels)});
     if (calls) run.calls = calls;
     async function attachCallPicture(input,picture,turnSignal) {
       const {data,controller}=picture;
-      const allowed=()=>!controller.signal.aborted && !config.pausedRoutes.includes(run.account+':'+data.channel_id);
+      const allowed=()=>!turnSignal.aborted && !controller.signal.aborted && picture.valid() &&
+        !config.pausedRoutes.includes(run.account+':'+data.channel_id);
       if (!allowed() || current.imageMode==='off' || activeImages>=3) return;
       const direct=current.imageMode==='auto' && run.handle.supportsImageInput===true;
       if (!direct && !current.imageModel) return;
       const taskSignal=AbortSignal.any([turnSignal,controller.signal]);
-      let view;
-      try { view=await social.wantsPicture(input.peer,input.text,data.content,taskSignal); }
-      catch { return; }
-      if (!view || !allowed() || activeImages>=3 || Date.now()-picture.at>60000) return;
+      if (!picture.files) {
+        let view;
+        try { view=await social.wantsPicture(input.peer,input.text,data.content,taskSignal,allowed); }
+        catch { return; }
+        if (!view || !allowed() || activeImages>=3 || Date.now()-picture.at>60000) return;
+      }
       activeImages++;
       try {
-        const images=imageAttachments(data);
-        const question=input.text+'\n【通话中这位发言人发来的图片】'+data.content.slice(0,320);
-        const result=await imageNote({ctx,account:run.account,channel:data.channel_id,
-          input:{text:question,messageId:data.id},images,attachments:data.attachments,
+        const images=picture.files?.images ?? imageAttachments(data);
+        const question=picture.files ? input.text+'\n【获准查看的频道图片，仅作参考】' :
+          input.text+'\n【通话中这位发言人发来的图片】'+data.content.slice(0,320);
+        const checkAccess=()=>{
+          if (!allowed()) controller.abort();
+          taskSignal.throwIfAborted();
+        };
+        const result=await imageNote({ctx,account:run.account,channel:data.channel_id,checkAccess,
+          input:{text:question,messageId:data.id},images,attachments:picture.files?.attachments ?? data.attachments,temporary:Boolean(picture.files),
           onPrepared:routes=>recordImages(input.messageId,routes),model:current.imageModel,direct,
-          limitMiB:direct && !current.imageModel ? hostImageLimitMiB : imageLimitFor(config.imageLimitsMiB,current.imageModel),
+          limitMiB:direct && !current.imageModel ? hostImageLimitMiB : effectiveImageLimit(config,ctx.models,current.imageModel),
           reasoning:current.imageReasoning,timeoutSeconds:current.imageTimeout,signal:taskSignal,download:downloadImage});
         if (!allowed()) return;
+        picture.attached=true;
+        // Once accepted, keep edit/delete cancellation but don't expire mid-reply.
+        clearTimeout(picture.timer);
         if (result.native) {
           input.images=result.native.map(p=>p.image);
-          if (current.imageModel) nativeQuestions.set(input.messageId,{numbers:result.native.map(p=>p.number),question});
+          if (current.imageModel) nativeQuestions.set(input.messageId,{numbers:result.native.map(p=>p.number),question,checkAccess});
         }
-        input.text=(question+'\n'+(result.note || '')).slice(0,16000);
+        if (picture.files) picture.note=result.note;
+        else input.text=(question+'\n'+(result.note || '')).slice(0,16000);
       } catch { if (allowed()) input.text+='\n【通话图片暂时无法读取】'; }
       finally { activeImages--; }
     }
@@ -238,18 +313,24 @@ export async function startPlugin(ctx, makeClient, downloadImage = fetch, callDr
       report.skipped = [...report.skipped, ...report.original].sort((a,b) => a-b);
       report.original = [];
     }
-    const setStatus = value => { if (!signal.aborted) status = value; };
-    const connectionFailed = (label, error) => {
+    const gateway = (connected,label) => {
+      if (signal.aborted) return;
+      run.online=connected;
+      status=label;
+      autonomy.refresh();
+    };
+    const connectionFailed = (label, error, disconnected=false) => {
       if (signal.aborted) return;
       run.lastCode = connectionCode(error) || run.lastCode;
       reportError(label, error, run.lastCode);
-      setStatus(label);
+      // A nonfatal SDK error does not close a working gateway session.
+      if (disconnected || !run.online) gateway(false,label);
     };
     client.on(Events.Error, error => connectionFailed('Discord 连接异常', error));
     client.on(Events.ShardError, error => connectionFailed('Discord 网关连接异常', error));
-    client.on(Events.ShardReconnecting, () => { if (calls) calls.disconnect(); setStatus('正在重连'); });
-    client.on(Events.ShardResume, () => { setStatus('已连接'); autonomy.refresh(); });
-    client.on(Events.ShardDisconnect, event => { if (calls) calls.disconnect(); connectionFailed('Discord 网关连接已断开',event); });
+    client.on(Events.ShardReconnecting, () => { autonomy.invitations.clear(); if (calls) calls.disconnect(); gateway(false,'正在重连'); });
+    client.on(Events.ShardResume, () => gateway(true,'已连接'));
+    client.on(Events.ShardDisconnect, event => { autonomy.invitations.clear(); if (calls) calls.disconnect(); connectionFailed('Discord 网关连接已断开',event,true); });
     async function dispatch(packet) {
       if (signal.aborted) return;
       run.activity?.observe(packet);
@@ -272,7 +353,7 @@ export async function startPlugin(ctx, makeClient, downloadImage = fetch, callDr
                 try {
                   const answer = await describePictures(ctx, {
                     model:current.imageModel, reasoning:current.imageReasoning, timeoutSeconds:current.imageTimeout,
-                    signal:AbortSignal.any([signal, options.signal])
+                    checkAccess:context.checkAccess,signal:AbortSignal.any([signal, options.signal])
                   }, context.question, images.map((image,i) => ({number:context.numbers[i], image})));
                   if (answer.state !== 'done') {
                     failedOriginals(messageId, answer.note);
@@ -308,7 +389,7 @@ export async function startPlugin(ctx, makeClient, downloadImage = fetch, callDr
                 }
               };
               await deliver(client.rest, message, current, user.id, deliverySignal, client.channels, useSpeech ? makeAudio : undefined,
-                {options:config.bubbles,store:ctx.config,history:run.deliveries,reactions:config.reactions,
+                {language:config.language,invitation:autonomy.invitations.delivery(message),options:config.bubbles,store:ctx.config,history:run.deliveries,reactions:config.reactions,
                   stickers:social.stickers(message.peer.startsWith('guild:') ? message.peer.split(':')[1] : undefined),
                   confirmed:message.transient ? undefined : social.confirmed,
                   catalog:config.customEmojis && message.peer.startsWith('guild:') ?
@@ -322,14 +403,14 @@ export async function startPlugin(ctx, makeClient, downloadImage = fetch, callDr
           run.account = user.id;
           social.ready();
         }
-        setStatus('已连接');
-        autonomy.refresh();
+        gateway(true,'已连接');
         if (!run.registering) {
           run.registering = true;
           try {
             if (current.channels.length && !run.commandId) {
               try {
-                run.commandId = await registerCommand(client.rest,user.id,signal);
+                run.commandId = await registerCommand(client.rest,user.id,signal,undefined,true,
+                  error=>reportError('命令翻译更新失败',error));
                 run.commandNotice = '';
               } catch (error) {
                 if (!signal.aborted) {
@@ -341,7 +422,8 @@ export async function startPlugin(ctx, makeClient, downloadImage = fetch, callDr
             if (!signal.aborted && !run.voiceCommandId) {
               try {
                 // Recognize an existing command even after calls are disabled.
-                run.voiceCommandId = await registerCommand(client.rest,user.id,signal,voiceCommand,Boolean(calls));
+                run.voiceCommandId = await registerCommand(client.rest,user.id,signal,voiceCommand,Boolean(calls),
+                  error=>reportError('命令翻译更新失败',error));
                 run.voiceCommandNotice = '';
               } catch (error) {
                 if (calls && !signal.aborted) {
@@ -353,6 +435,7 @@ export async function startPlugin(ctx, makeClient, downloadImage = fetch, callDr
           } finally { run.registering = false; }
         }
       } else if (packet.t === 'INTERACTION_CREATE') {
+        if (packet.d.data?.custom_id) return autonomy.invitations.respond(packet.d,run);
         await handleCommand(packet.d, {
           rest: client.rest, commandId: run.commandId, voiceCommandId: run.voiceCommandId, calls, account: run.account, signal, serial,
           getConfig: () => config, channelManager: client.channels,
@@ -383,9 +466,12 @@ export async function startPlugin(ctx, makeClient, downloadImage = fetch, callDr
         run.turns.add(item, mode, item.guild ? config.channelWaitMs : config.dmQuietMs);
       } else if (packet.t === 'MESSAGE_UPDATE' || packet.t === 'MESSAGE_DELETE') {
         const data = packet.d;
+        // Discord also emits updates for link previews, pins and other metadata.
+        if (packet.t==='MESSAGE_UPDATE' && typeof data.content!=='string' &&
+            !Array.isArray(data.attachments) && !data.edited_timestamp) return;
         autonomy.changed(data.channel_id,data.id);
         social.revise(data.channel_id,data.id);
-        if (calls) { calls.forgetPicture(data.channel_id,data.id); calls.cancelText(data.channel_id,data.id); }
+        if (calls) { calls.forgetPicture(data.channel_id,data.id); calls.cancelText(data.channel_id,data.id,packet.t==='MESSAGE_UPDATE' ? data : undefined); }
         run.turns.revise(data.id, data.channel_id, data.guild_id, packet.t === 'MESSAGE_UPDATE' ? data : undefined);
       } else if (packet.t === 'MESSAGE_DELETE_BULK') {
         for (const id of packet.d.ids) {
@@ -406,7 +492,7 @@ export async function startPlugin(ctx, makeClient, downloadImage = fetch, callDr
       const supported = voice ? [] : imageAttachments(data);
       const direct = current.imageMode === 'auto' && run.handle.supportsImageInput === true;
       const canRead = current.imageMode !== 'off' && (direct || Boolean(current.imageModel));
-      const limitMiB = direct && !current.imageModel ? hostImageLimitMiB : imageLimitFor(config.imageLimitsMiB, current.imageModel);
+      const limitMiB = direct && !current.imageModel ? hostImageLimitMiB : effectiveImageLimit(config,ctx.models,current.imageModel);
       const mediaSettings = config;
       if ((voice || supported.length) && expiredImage(data.id)) return;
       const hint = voice ? '' : supported.length && current.imageMode === 'auto' && !canRead
@@ -416,9 +502,11 @@ export async function startPlugin(ctx, makeClient, downloadImage = fetch, callDr
       if (!voice && !textInput && !supported.length && !hint) return;
       const input = textInput ?? incoming(data, run.account, config, voice ? '语音留言' : '请看看这张图。', listed || checkParent);
       if (!input) return;
-      const sendImageStatus = (text, kind = 'status') => deliver(client.rest, {account: run.account, peer: input.peer, text,
+      const sendImageStatus = (text, kind = 'status') => deliver(client.rest, {account: run.account, peer: input.peer, text:notice(text,config.language),
         replyTo: input.messageId, deliveryId: 'discord-image-' + kind + ':' + input.messageId}, current, run.account, signal, client.channels);
-      const command = data.content.trim();
+      const rawCommand = data.content.trim();
+      const command = new Map([['whale call','鲸鲸通话'],['whale group call','鲸鲸组队通话'],['whale hang up','鲸鲸挂断']])
+        .get(rawCommand.toLowerCase()) ?? rawCommand;
       if (calls && input.peer === 'dm:'+current.owner && data.type === 0 && !data.attachments?.length && !data.sticker_items?.length &&
           ['鲸鲸通话','鲸鲸组队通话','鲸鲸挂断'].includes(command)) {
         return {control:async () => {
@@ -561,7 +649,7 @@ export async function startPlugin(ctx, makeClient, downloadImage = fetch, callDr
     client.on(Events.Raw, packet => {
       void dispatch(packet).catch(error => {
         if (signal.aborted) return;
-        if (packet.t === 'READY') connectionFailed('注册渠道失败，请核对人格并重新连接', error);
+        if (packet.t === 'READY') connectionFailed('注册渠道失败，请核对人格并重新连接', error,true);
         ctx.logger.warn('Discord 事件未完成', { event: packet.t });
       });
     });
@@ -603,7 +691,7 @@ export async function startPlugin(ctx, makeClient, downloadImage = fetch, callDr
   ctx.effect(() => stop);
   function voiceRooms(value) {
     const ids = voiceChannelIds(value);
-    if (status !== '已连接' || !active) return {online:false, rooms:ids.map(id => ({id,kind:'offline'}))};
+    if (!online()) return {online:false, rooms:ids.map(id => ({id,kind:'offline'}))};
     const rooms = ids.map(id => {
       const channel = active.client.channels.cache.get(id);
       if (!channel?.guild?.available) return {id, kind:'unknown'};
@@ -621,15 +709,21 @@ export async function startPlugin(ctx, makeClient, downloadImage = fetch, callDr
     try { return voiceRooms(config.callChannel).rooms; }
     catch { return []; }
   }
+  const local=text=>notice(text,config.language);
+  function callState() {
+    const data=active?.calls?.diagnostics();
+    if (!data || config.language!=='en') return data;
+    return {...data,...(data.lastSpeech && {lastSpeech:{...data.lastSpeech,steps:data.lastSpeech.steps.map(local)}})};
+  }
   const connectionState = () => ({
-    status: [status, active?.social?.notice(), active?.commandNotice, active?.voiceCommandNotice].filter(Boolean).join(' · '), lastError,
+    status: [status, active?.social?.notice(), active?.commandNotice, active?.voiceCommandNotice].filter(Boolean).map(local).join(' · '), lastError:local(lastError),
     ...(active?.deliveries.length && {deliveries:active.deliveries}),
-    ...(config.callChannel && {voiceDiagnostics:{rooms:roomChecks(), ...active?.calls?.diagnostics()}}),
-    online: status === '已连接', enabled: config.enabled,
+    ...(config.callChannel && {voiceDiagnostics:{rooms:roomChecks(), ...callState()}}),
+    online: online(), enabled: config.enabled,
     ...(active?.imageReport && {imageReport: {
       original:active.imageReport.original, described:active.imageReport.described, skipped:active.imageReport.skipped,
       ...(active.imageReport.skipped.length && {skippedText:active.imageReport.skipped.map(n =>
-        '图'+n+' · '+(active.imageReport.reasons[n] || '未能确认处理结果，请重发。')).join('\n')})
+        local('图')+n+' · '+local(active.imageReport.reasons[n] || '未能确认处理结果，请重发。')).join('\n')})
     }}),
     account: active?.account || '', canBind: Boolean(active?.handle && config.owner)
   });
@@ -639,6 +733,10 @@ export async function startPlugin(ctx, makeClient, downloadImage = fetch, callDr
       if (config.revision!==revision) return '配置已变更，请刷新设置。';
       return autonomy.check();
     }),
+    channelList() {
+      if (!online()) return {online:false,channels:[]};
+      return {online:true,channels:channelChoices(active.client)};
+    },
     voiceRooms(value) {
       const result = voiceRooms(value);
       return result.online ? result : {online:false, rooms:[]};
@@ -647,9 +745,28 @@ export async function startPlugin(ctx, makeClient, downloadImage = fetch, callDr
       if (!ctx.models.list('tts').some(m => m.id === model))
         throw new VoiceNotice('请先选择可用的语音回复模型。');
       if (voice.length > 256 || /[\x00-\x1f]/.test(voice)) throw new VoiceNotice('请检查音色 ID。');
-      return synthesizeReply(ctx,model,voice,'你好，今天想聊点什么？',AbortSignal.any([ctx.signal,signal]));
+      return synthesizeReply(ctx,model,voice,notice('你好，今天想聊点什么？',config.language),AbortSignal.any([ctx.signal,signal]));
     },
-    state: () => ({ config, autonomyStatus:autonomy.status(), ...connectionState(), personas: ctx.personas.list(), ttsModels:ctx.models.list('tts'), speechModels:ctx.models.list('stt'), listeningModels:ctx.models.list('chat').filter(m => m.callable && acceptsVoice(m)), imageModels: ctx.models.list('chat').filter(m => m.callable) }),
+    state: ({recommend = false} = {}) => {
+      if (!recommend) return {config, ...connectionState()};
+      const speechModels = ctx.models.list('stt'), ttsModels = ctx.models.list('tts');
+      const chat = ctx.models.list('chat').filter(m => m.callable);
+      return { config, toolsSupported:supportsCallTools(ctx), firstRun, autonomyStatus:autonomy.status(), ...connectionState(),
+        personas:ctx.personas.list(), ttsModels, speechModels,
+        voiceSuggestions:voiceSuggestions(ctx,config,speechModels,ttsModels),
+        listeningModels:chat.filter(acceptsVoice),
+        imageModels:chat.map(m => ({ ...m, limitMiB:effectiveImageLimit(config,ctx.models,m.id) })) };
+    },
+    language:()=>config.language,
+    setLanguage:(revision,language)=>serial(async()=>{
+      if (revision!==config.revision) throw Error('配置已变更，请刷新后再保存。');
+      if (!['zh-CN','en'].includes(language)) throw Error('Invalid language');
+      if (language===config.language) return;
+      const next={...config,language,revision:randomUUID()};
+      // A language preference alone does not complete the first-run guide.
+      await ctx.config.save('config.json',firstRun ? {language,revision:next.revision,setupPending:true} : next);
+      config=next;
+    }),
     reconnect: revision => serial(async () => {
       if (revision !== config.revision) throw Error('配置已变更，请刷新后再连接。');
       if (!config.enabled) throw Error('请先启用并保存 Discord 连接。');
@@ -658,7 +775,7 @@ export async function startPlugin(ctx, makeClient, downloadImage = fetch, callDr
     }),
     save: (revision, fields) => serial(async () => {
       if (revision !== config.revision) throw Error('配置已变更，请刷新后再保存。');
-      const next = validate({ ...fields, imageLimitsMiB:config.imageLimitsMiB, pausedRoutes: config.pausedRoutes, token: fields.token || config.token, revision: randomUUID() });
+      const next = validate({ ...fields, language:config.language, autoImageLimits:config.autoImageLimits === true, imageLimitsMiB:config.imageLimitsMiB, pausedRoutes: config.pausedRoutes, token: fields.token || config.token, revision: randomUUID() });
       if (next.callInterrupt === 'auto' && !ctx.models.list('chat').some(m=>m.callable && m.id === next.callJudge))
         throw Error('请在「社交与陪伴 → 语音陪伴」选择已启用的判断模型。');
       if (next.ttsModel) synthesisConnection(ctx,next.ttsModel);
@@ -667,15 +784,14 @@ export async function startPlugin(ctx, makeClient, downloadImage = fetch, callDr
       if (next.imageMode !== 'off' && next.imageModel && !ctx.models.list('chat').some(m => m.id === next.imageModel && m.callable))
         throw Error('请选择已启用、支持图像输入的对话模型。');
       const persona = ctx.personas.list().find(p => p.id === next.persona);
-      if ((next.callOnName || next.social.quietCall) && !persona?.name?.trim() && !callAliases(next.callAliases).length)
+      if (((next.callOnName && next.callGuest) || next.social.quietCall) && !persona?.name?.trim() && !callAliases(next.callAliases).length)
         throw Error('当前人格缺少名字，请先在「语音 → 通话互动」填写通话昵称。');
       if (!persona) throw Error('请选择已存在的人格。');
       // Read these settings on the next message or playback without disconnecting active calls.
-      const policyKeys = ['dmQuietMs','dmDebounce','channelMerge','bubbles','typing','reactions','customEmojis','channelWaitMs','callNoiseFilter','callVolume','callJudge','callInterrupt','callPauseMs','callTopicSeconds','stickers','lookupReplies','quoteImages'];
-      const policyChanged = policyKeys.some(key => next[key] !== config[key]);
-      const reconnect = !policyChanged || Object.keys(next).some(key => key !== 'revision' && !policyKeys.includes(key)
+      const reconnect = Object.keys(next).some(key => key !== 'revision' && !liveSetting(key)
         && !isDeepStrictEqual(next[key], config[key]));
       await ctx.config.save('config.json', next);
+      firstRun=false;
       const topicChanged = next.callTopicSeconds !== config.callTopicSeconds;
       config = next;
       if (reconnect) await restart();
@@ -689,6 +805,7 @@ export async function startPlugin(ctx, makeClient, downloadImage = fetch, callDr
       if (!ctx.models.list('chat').some(m => m.callable && m.id === model)) throw Error('所选模型已不可用。');
       const next = validate({...config, imageLimitsMiB:{...config.imageLimitsMiB, [model]:limitMiB}, revision:randomUUID()});
       await ctx.config.save('config.json', next);
+      firstRun=false;
       config = next;
     }),
     binding: (action, form) => serial(async () => {

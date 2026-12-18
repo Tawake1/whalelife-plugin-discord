@@ -5,6 +5,10 @@ export const bubbleDefaults = Object.freeze({
   scope:'off', rule:'sentence', pattern:'', limit:150, minMs:1500, maxMs:3500
 });
 
+export function bubbleDelay({minMs,maxMs}) {
+  return minMs + Math.random() * (maxMs - minMs);
+}
+
 export function validateBubbles(value = bubbleDefaults) {
   if (!value || !['off','dm','guild','all'].includes(value.scope) || !['sentence','line','custom'].includes(value.rule))
     throw Error('请选择有效的分段范围和规则。');

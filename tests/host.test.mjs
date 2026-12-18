@@ -51,7 +51,7 @@ test('独立宿主进程：配置、网页续聊、频道/讨论串隔离、多�
   const folder = join(root, 'plugins/discord');
   await mkdir(folder, { recursive: true });
   await mkdir(join(root, 'config'));
-  for (const name of ['plugin.yaml', 'package.json', 'index.ts', 'plugin.mjs', 'autonomy.mjs', 'presence.mjs', 'social.mjs', 'guild-emoji.mjs', 'voice-activity.mjs', 'bubbles.mjs', 'incoming-turns.mjs', 'images.mjs', 'commands.mjs', 'vision.mjs', 'voice.mjs', 'voice-channels.mjs', 'call-address.mjs', 'call-dialogue.mjs', 'calls.mjs', 'call-driver.mjs', 'call-media.mjs', 'receipts.mjs', 'transport.mjs', 'settings.mjs', 'settings-theme.mjs'])
+  for (const name of ['plugin.yaml', 'package.json', 'english.mjs', 'locale.mjs', 'support.mjs', 'index.ts', 'plugin.mjs', 'autonomy.mjs', 'invitations.mjs', 'presence.mjs', 'social.mjs', 'guild-emoji.mjs', 'voice-activity.mjs', 'bubbles.mjs', 'incoming-turns.mjs', 'images.mjs', 'commands.mjs', 'vision.mjs', 'voice.mjs', 'voice-channels.mjs', 'call-address.mjs', 'call-dialogue.mjs', 'call-listening.mjs', 'call-tools.mjs', 'calls.mjs', 'call-driver.mjs', 'call-media.mjs', 'receipts.mjs', 'transport.mjs', 'settings.mjs', 'settings-theme.mjs', 'settings-dialogs.mjs', 'settings-channels.mjs'])
     await copyFile(join(source, name), join(folder, name));
   await cp(join(source, 'node_modules'), join(folder, 'node_modules'), { recursive: true });
   const config = JSON.parse(await readFile(join(host, 'config.example.json'), 'utf8'));
@@ -110,7 +110,9 @@ test('独立宿主进程：配置、网页续聊、频道/讨论串隔离、多�
   });
   await writeFile(join(root, 'config/config.json'), JSON.stringify(config));
   const judgments = [], socialTasks = [];
-  let decision = 'KEEP';
+  let decision = 'KEEP', listeningAnswer;
+  const listeningTasks=[],toolDecisions=[];
+  let pick;
   let app, cookie, url, chatReply = '模拟回复';
   const calls = [], visionRequests = [], nativeCalls = [];
   const modelHttp = await import(pathToFileURL(join(host, 'core/model-http.ts')));
@@ -120,6 +122,16 @@ test('独立宿主进程：配置、网页续聊、频道/讨论串隔离、多�
     assert.equal(app.runtime.records.get('discord')?.status, 'active', app.runtime.records.get('discord')?.error);
     app.llm.chat = async input => {
       const prompt=input.messages.map(m=>m.content).join('\n');
+      if (prompt.includes('这是 Discord 通话工具选择')) {
+        const names=input.tools?.map(t=>t.function.name)??[];
+        if (input.messages.at(-1)?.role==='tool') return {text:'{"action":"reply"}',toolCalls:[],usage:{}};
+        toolDecisions.push({names,prompt});
+        return {text:'',toolCalls:pick?[{id:'pick_'+toolDecisions.length,name:pick[0],arguments:JSON.stringify(pick[1])}]:[],usage:{}};
+      }
+      if (prompt.includes('你正在 Discord 语音房自然倾听')) {
+        listeningTasks.push(prompt);
+        return {text:JSON.stringify(await listeningAnswer),toolCalls:[],usage:{}};
+      }
       if (prompt.includes('获准的通话好友刚刚进出语音房')) {
         socialTasks.push(prompt);
         return {text:'{"action":"text","value":"模拟自主接话"}',toolCalls:[],usage:{}};
@@ -159,14 +171,50 @@ test('独立宿主进程：配置、网页续聊、频道/讨论串隔离、多�
   await open(); // Load the unmodified production entry first, with networking disabled by default.
   assert.equal((await fetch(url + settings)).status, 401);
   assert.deepEqual(await (await request('/plugins/discord/voice-rooms',{rooms:channel})).json(),{online:false,rooms:[]});
+  assert.equal((await fetch(url+'/plugins/discord/channel-list')).status,401);
+  assert.deepEqual(await (await request('/plugins/discord/channel-list')).json(),{online:false,channels:[]});
   const freshSettings = await (await request(settings)).text();
   assert.match(freshSettings, /连接已关闭/);
+  assert.match(freshSettings, /id="first-guide" open/);
+  assert.match(freshSettings, /value="dm" selected>仅私聊/);
+  assert.match(freshSettings, /value="line" selected>仅按换行/);
+  assert.match(freshSettings, /name="callOnName"[^>]*checked/);
   assert.match(freshSettings, /name="callVolume"[^>]+value="100"/);
   assert.match(freshSettings, /name="dmDebounce" type="checkbox" checked/);
   assert.match(freshSettings, /name="channelMerge" type="checkbox" checked/);
   assert.match(freshSettings, /name="dmQuietMs"[^>]+value="1500"/);
   assert.match(freshSettings, /value="auto" selected>自动（优先直看）/);
   assert.equal((await request('/plugins/discord/save', { revision:'', enabled:'on', persona:'whale', owner:'123' })).status, 400);
+  const languageRoute='/plugins/discord/language';
+  assert.equal((await request(languageRoute,{revision:'',language:'invalid'})).status,400);
+  assert.equal((await request(languageRoute,{revision:'',language:'en'})).status,200);
+  const firstEnglish=await (await request(settings)).text();
+  assert.match(firstEnglish,/<html lang="en">/);
+  assert.match(firstEnglish,/What would you like to learn about/);
+  assert.match(firstEnglish,/id="first-guide" open/);
+  assert.equal((await request(languageRoute,{revision:'',language:'zh-CN'})).status,400);
+  const englishRevision=hidden(firstEnglish,'revision');
+  await app.close();
+  await open();
+  const reopened=await (await request(settings)).text();
+  assert.match(reopened,/<html lang="en">/);
+  assert.match(reopened,/id="first-guide" open/);
+  const bad=await request('/plugins/discord/save',{revision:englishRevision,persona:'whale',owner:'123'});
+  assert.equal(bad.status,400);
+  assert.match(await bad.text(),/Check the persona, user ID and channel IDs/);
+  assert.equal((await request(languageRoute,{revision:englishRevision,language:'zh-CN'})).status,200);
+  const restored=await (await request(settings)).text();
+  assert.match(restored,/<html lang="zh-CN">/);
+  const setupSave = await request('/plugins/discord/save',{revision:hidden(restored,'revision'),persona:'whale',imageMode:'auto'});
+  assert.equal(setupSave.status,303,await setupSave.text());
+  const afterSetup = await (await request(settings)).text();
+  assert.match(afterSetup,/class="shortcuts">[\s\S]*?id="first-guide">\s*<summary><span>使用指南<\/span>/);
+  assert.doesNotMatch(afterSetup,/想先了解哪些功能|先在下方填写 Token/);
+  const firstConfig=JSON.parse(await readFile(join(folder,'data/config.json'),'utf8'));
+  assert.equal(firstConfig.autoImageLimits,true);
+  assert.equal(firstConfig.callOnName,true);
+  assert.equal(firstConfig.bubbles.scope,'dm');
+  assert.equal(firstConfig.enabled,false);
   await app.close();
   // Swap only the client factory for an in-process Gateway/REST double in the isolated fixture.
   await writeFile(join(folder, 'index.ts'), `
@@ -212,11 +260,16 @@ test('独立宿主进程：配置、网页续聊、频道/讨论串隔离、多�
         client.destroy = async () => {};
         let firstLookup = true;
         client.channels = {cache:new Map([[roomId,{type:2,name:'语音大厅',guild}],
-          ['${channel}',{type:0,name:'闲聊',guild,isTextBased:()=>true}]]), async fetch(id) {
+          ['${channel}',{id:'${channel}',type:0,name:'闲聊',guild,permissionsFor:()=>({has:()=>true}),isTextBased:()=>true}]]), async fetch(id) {
           if(id===roomId) return {id,type:2,guild,permissionsFor:()=>({has:()=>true})};
           if (firstLookup) { firstLookup = false; await new Promise(resolve => setTimeout(resolve,100)); }
           return {id, guildId:'${server}',parentId:'${channel}',isThread:()=>id==='${thread}'}; }};
         client.rest = { async get(path) {
+            if (path==='/channels/${channel}/messages') return [{
+              type:0,author:{id:'${friend}',username:'海狮'},content:'约好周六去滑冰',
+              attachments:[{id:'${friend}',content_type:'image/png',size:68,
+                url:'https://cdn.discordapp.com/attachments/${channel}/${friend}/photo.png'}],
+              id:String(BigInt(Date.now()-1420070400000)<<22n),channel_id:'${channel}',guild_id:'${server}'}];
             if (path==='/channels/${dmChannel}/messages/${friend}')
               return {id:'${friend}',channel_id:'${dmChannel}',author:{id:'${bot}'},content:'补回的老消息'};
             return [];
@@ -264,6 +317,9 @@ test('独立宿主进程：配置、网页续聊、频道/讨论串隔离、多�
   const saved = await request('/plugins/discord/save', save);
   assert.equal(saved.status, 303, await saved.text());
   const html = await (await request(settings)).text();
+  assert.match(html,/id="first-guide">\s*<summary><span>使用指南<\/span>/);
+  assert.doesNotMatch(html,/私聊默认等你停下|也已默认开启/);
+  assert.match(html,/value="off" selected>关闭<\/option><option value="dm"/);
   assert.match(html, /已连接/);
   assert.ok(!html.includes(save.token));
   assert.equal((await request('/plugins/discord/save', save)).status, 400);
@@ -369,7 +425,11 @@ test('独立宿主进程：配置、网页续聊、频道/讨论串隔离、多�
   await until(async () => (await service().sent()).length === 1);
   assert.equal(visionRequests.length, 3);
   assert.match(calls.at(-1), /红色标记/);
-  const confirmed = await (await request('/plugins/discord/binding', { ...binding, action:'preview' })).text();
+  // REST can confirm before the host finishes committing the turn receipt.
+  const confirmed = await until(async()=>{
+    const html=await (await request('/plugins/discord/binding', { ...binding, action:'preview' })).text();
+    return html.includes('私信等待或处理中') ? undefined : html;
+  });
   assert.equal(hidden(confirmed, 'old'), web);
   const reset = await request('/plugins/discord/binding', { ...binding, old:web, action:'independent' });
   assert.equal(reset.status, 200, await reset.text());
@@ -768,6 +828,10 @@ test('独立宿主进程：配置、网页续聊、频道/讨论串隔离、多�
   assert.equal(synthesisRequests.length,4);
 
   const room='100000000000001234';
+  const list = await request('/plugins/discord/channel-list');
+  assert.equal(list.headers.get('cache-control'),'no-store');
+  assert.deepEqual(await list.json(),{online:true,channels:[
+    {id:channel,kind:'text',server:'测试服务器',serverId:server,name:'闲聊',permissions:{查看频道:true,发送消息:true,读取历史:true},allowed:true}]});
   const roomInfo = await (await request('/plugins/discord/voice-rooms',{rooms:[room,channel,friend].join(',')})).json();
   assert.deepEqual(roomInfo,{online:true,rooms:[
     {id:room,kind:'voice',server:'测试服务器',name:'语音大厅'},
@@ -1067,7 +1131,10 @@ test('独立宿主进程：配置、网页续聊、频道/讨论串隔离、多�
   };
   await startStory();
   const firstStory = (await service().played()).length;
+  // The mock transcriber delays its response. Wait for each actual floor decision
+  // before finishing playback, even on hosts where the judge takes longer.
   await say(friend,'小明，过来一下',false);
+  await until(async()=>(await diagnostics()).voiceDiagnostics.lastSpeech.steps.includes('自主判断 · 继续播报，不接话'));
   assert.equal((await service().pauses()).at(-1),800);
   assert.equal(judgments.at(-1).model,'vision');
   assert.equal(judgments.at(-1).data.当前句,'我去散步了。');
@@ -1075,6 +1142,7 @@ test('独立宿主进程：配置、网页续聊、频道/讨论串隔离、多�
   assert.equal((await service().playbackStatus()).playing,true);
   decision='FINISH';
   await say(owner,'鱼宝，这是真的吗？',false);
+  await until(async()=>(await diagnostics()).voiceDiagnostics.lastSpeech.steps.includes('自主判断 · 说完这句再让话'));
   assert.equal((await service().playbackStatus()).playing,true);
   await service().finishAudio();
   await until(async()=>(await service().played()).length===firstStory+1);
@@ -1084,6 +1152,7 @@ test('独立宿主进程：配置、网页续聊、频道/讨论串隔离、多�
   decision='YIELD';
   const stoppedBefore = (await service().playbackStatus()).stopped;
   await say(friend,'给我等一下，外卖到了',false);
+  await until(async()=>(await diagnostics()).voiceDiagnostics.lastSpeech.steps.includes('自主判断 · 立即让话'));
   assert.equal((await service().playbackStatus()).stopped,stoppedBefore+1);
   // An unaddressed speaker can take the floor without waking the bot.
   await say(owner,'鱼宝，我回来了',true);
@@ -1135,7 +1204,11 @@ test('独立宿主进程：配置、网页续聊、频道/讨论串隔离、多�
   const bubbleForm = {bubbleScope:'dm',bubbleRule:'sentence',bubbleLimit:'150',bubblePattern:'',bubbleMinMs:'0',bubbleMaxMs:'0'};
   chatReply = '好呀！你想吃什么？我陪你去。';
   const bubblePreview = await request('/plugins/discord/bubble-preview',{...bubbleForm,sample:chatReply});
-  assert.deepEqual((await bubblePreview.json()).parts,['好呀！','你想吃什么？','我陪你去。']);
+  assert.deepEqual(await bubblePreview.json(),{parts:['好呀！','你想吃什么？','我陪你去。'],delays:[0,0]});
+  const timed = await request('/plugins/discord/bubble-preview',{...bubbleForm,sample:chatReply,bubbleMinMs:'520',bubbleMaxMs:'520'});
+  assert.deepEqual((await timed.json()).delays,[520,520]);
+  const unsplit = await request('/plugins/discord/bubble-preview',{...bubbleForm,sample:chatReply,bubbleScope:'off'});
+  assert.deepEqual(await unsplit.json(),{parts:[chatReply],delays:[]});
   assert.equal((await request('/plugins/discord/save',{...policy,...bubbleForm,revision:await revision()})).status,303);
   const messageCount = (await service().sent()).length, beforeBubbles = calls.length;
   const bubbleId = fresh(700);
@@ -1277,6 +1350,47 @@ test('独立宿主进程：配置、网页续聊、频道/讨论串隔离、多�
   await sendAndRead({...dm,id:fresh(963),content:'继续聊吧'});
   assert.match(calls.at(-1),/一对一通话.*刚发的这幅画/);
 
+  // Run the selected persona through the host's real isolated transient task path.
+  await applyMedia({...roomSettings,callAliases:'鱼宝',socialSettings:'1',social_naturalListening:'on',social_callGestures:'on'});
+  assert.match(await dial(),/已接通/);
+  listeningAnswer={action:'silent'};
+  await say(owner,'今天散步走了好久',false);
+  await until(async()=>(await diagnostics()).voiceDiagnostics.lastSpeech.steps.includes('自然倾听 · 安静听着'));
+  assert.doesNotMatch(listeningTasks.at(-1),/星空画展|网页私信暗号|刚发的这幅画/);
+  const beforeAside=calls.length;
+  listeningAnswer={action:'ack',value:'哇，好远呀'};
+  spokenLine='走了整整十公里';
+  const asideCount=(await service().played()).length;
+  await service().speak(owner);
+  await until(async()=>(await service().played()).length===asideCount+1);
+  assert.equal(synthesisRequests.at(-1).body.input,'哇，好远呀');
+  assert.match(listeningTasks.at(-1),/今天散步走了好久/);
+  assert.equal(calls.length,beforeAside);
+  await say(owner,'鱼宝，你觉得呢？',true);
+  assert.equal(listeningTasks.length,2);
+  assert.match(calls.at(-1),/今天散步走了好久/);
+  assert.match(calls.at(-1),/走了整整十公里/);
+  assert.match(calls.at(-1),/哇，好远呀/);
+  listeningAnswer={action:'ack',value:'嗯哼'};
+  await service().holdAudio();
+  spokenLine='说起来路上还遇到了';
+  await service().speak(owner);
+  await until(async()=>(await service().playbackStatus()).playing);
+  listeningAnswer={action:'reply'};
+  await say(owner,'一只猫，怎么给它找主人？',true);
+  assert.equal((await service().playbackStatus()).playing,false);
+  assert.match(calls.at(-1),/说起来路上还遇到了/);
+  assert.doesNotMatch(calls.at(-1),/嗯哼/);
+  const beforeGesture=(await service().sent()).length;
+  listeningAnswer={action:'emoji',value:'🐾'};
+  await say(owner,'小猫自己回家了',false);
+  await until(async()=>(await service().sent()).length===beforeGesture+1);
+  const gesture=(await service().sent()).at(-1);
+  assert.equal(gesture.path,'/channels/'+room+'/messages');
+  assert.equal(gesture.body.content,'🐾');
+  assert.deepEqual(gesture.body.allowed_mentions.parse,[]);
+  assert.match(await sendAndRead({...dm,id:fresh(968),content:'鲸鲸挂断'}),/已挂断/);
+
   await applyMedia({...roomSettings,channels:room,callGuest:friend,callAliases:'鱼宝',replyIntent:'on',
     socialSettings:'1',social_textVoice:'on',social_memberChanges:'on',social_activity:'on',social_voiceSignals:'on'});
   assert.match(await dial(),/已接通/);
@@ -1305,4 +1419,66 @@ test('独立宿主进程：配置、网页续聊、频道/讨论串隔离、多�
   assert.doesNotMatch(calls.at(-1),/星球探险|闭麦时打字/);
   assert.equal((await service().sent()).length,sentBefore);
   assert.match(await sendAndRead({...dm,id:fresh(971),content:'鲸鲸挂断'}),/已挂断/);
+
+  await applyMedia({...roomSettings,channels:channel,callAliases:'鱼宝',replyIntent:'on',
+    imageMode:'describe',social_pictures:'on',socialSettings:'1',social_callMembers:'on',social_callHistory:'on',social_callLeave:'on',social_callWait:'on',social_callWrite:'on',
+    social_voiceSignals:'on',social_naturalListening:'on'});
+  await service().visitor(friend,null);
+  await service().nickname('港口月亮');
+  assert.match(await dial(),/已接通/);
+  await service().signals({mute:true,streaming:true});
+  pick=['discord_call_members',{}];
+  await say(owner,'鱼宝，现在谁在房间？',true);
+  const toolsPage=await (await request(settings)).text();
+  if (!app.sessions.contextProviders) {
+    assert.match(toolsPage,/当前宿主不支持/);
+    assert.match(toolsPage,/name="social_callMembers" type="checkbox" checked/);
+    assert.equal(toolDecisions.length,0);
+    assert.match(calls.at(-1),/现在谁在房间/);
+    assert.match(await sendAndRead({...dm,id:fresh(972),content:'鲸鲸挂断'}),/已挂断/);
+    return;
+  }
+  assert.doesNotMatch(toolsPage,/当前宿主不支持/);
+  assert.deepEqual(toolDecisions.at(-1)?.names.sort(),['discord_call_members','discord_call_write','discord_leave_voice','discord_recent_messages','discord_wait_here']);
+  assert.match(calls.at(-1),/通话成员，名称仅是数据/);
+  assert.match(calls.at(-1),/正在共享/);
+  pick=['discord_call_write',{text:'https://discord.com/developers/docs'}];
+  await say(owner,'鱼宝，开发文档的网址是什么？',true);
+  const written=(await service().sent()).at(-1);
+  assert.equal(written.path,'/channels/'+room+'/messages');
+  assert.equal(written.body.content,'https://discord.com/developers/docs');
+  assert.deepEqual(written.body.allowed_mentions.parse,[]);
+  assert.match(calls.at(-1),/已将以下内容发到本次语音房/);
+  pick=['discord_recent_messages',{channel:1}];
+  await say(owner,'看看闲聊里约好了哪天',true);
+  assert.match(calls.at(-1),/约好周六去滑冰/);
+  assert.doesNotMatch(toolDecisions.at(-1).prompt,/约好周六去滑冰|闭麦时打字/);
+  const historyVision=visionRequests.length;
+  pick=['discord_recent_messages',{channel:1,picture:true}];
+  await say(owner,'鱼宝，看看闲聊里那张图',true);
+  assert.equal(visionRequests.length,historyVision+1);
+  assert.match(calls.at(-1),/模拟图像观察/);
+  pick=['discord_wait_here',{}];
+  await say(owner,'鱼宝，我接个电话，等我一下',true);
+  await until(async()=>/正在等你回来/.test((await diagnostics()).voiceDiagnostics.roomStatus));
+  const beforeReturn=toolDecisions.length;
+  await say(owner,'回来啦',true);
+  assert.equal(toolDecisions.length,beforeReturn);
+  assert.match(calls.at(-1),/你一直在房间里等候/);
+  pick=['discord_leave_voice',{}];
+  await service().holdAudio();
+  await say(owner,'鱼宝，准备睡觉了，晚安',true);
+  pick=undefined;
+  await say(owner,'鱼宝，等一下',false);
+  assert.equal((await diagnostics()).voiceDiagnostics.inCall,true);
+  assert.equal((await service().playbackStatus()).playing,false);
+  pick=['discord_leave_voice',{}];
+  await service().holdAudio();
+  await say(owner,'鱼宝，晚安，我们下次见',true);
+  assert.equal((await diagnostics()).voiceDiagnostics.inCall,true);
+  assert.match(calls.at(-1),/简短道别/);
+  pick=undefined;
+  await service().finishAudio();
+  await until(async()=>!(await diagnostics()).voiceDiagnostics.inCall);
+  assert.match((await diagnostics()).voiceDiagnostics.roomStatus,/自主离场/);
 });

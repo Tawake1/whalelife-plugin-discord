@@ -11,11 +11,13 @@ export function incomingTurns(handle, signal, report) {
   const admission = new Map();
   const live = new Map();
   const pendingIds = new Set();
+  const processing = new Map();
   // Only waiting items are mutable. Nothing already submitted can run twice on edit.
   const waiting = new Map();
   const deleted = new Set();
   signal.addEventListener('abort', () => {
-    for (const batch of collecting.values()) clearTimeout(batch.timer);
+    for (const batch of collecting.values()) clearTimeout(batch.deadline);
+    processing.clear();
     collecting.clear();
     for (const batch of new Set(waiting.values())) {
       clearTimeout(batch.timer);
@@ -29,8 +31,14 @@ export function incomingTurns(handle, signal, report) {
 
   function finish(item, result) {
     // Keep the image fallback context until the whole turn settles, including after an append.
+    // Admission must stay open to supplements while proactive actions wait for delivery.
+    const {peer} = item.input;
+    processing.set(peer,(processing.get(peer) ?? 0)+1);
     void Promise.resolve(result).then(receipt => item.finished(receipt))
       .catch(report).finally(() => {
+        const count=processing.get(peer);
+        if (count>1) processing.set(peer,count-1);
+        else processing.delete(peer);
         pendingIds.delete(item.input.messageId);
         item.cleanup();
       });
@@ -136,6 +144,7 @@ export function incomingTurns(handle, signal, report) {
 
   function flush(batch) {
     clearTimeout(batch.timer);
+    clearTimeout(batch.deadline);
     for (const item of batch.items) waiting.delete(item.input.messageId);
     if (batch.release) return batch.release();
     if (collecting.get(batch.peer) !== batch) return;
@@ -149,7 +158,7 @@ export function incomingTurns(handle, signal, report) {
   }
 
   return {
-    busy: peer => collecting.has(peer) || admission.has(peer),
+    busy: peer => collecting.has(peer) || admission.has(peer) || processing.has(peer),
     revise(id, channel, guild, patch) {
       const batch = waiting.get(id);
       if (!batch) return;
@@ -190,11 +199,14 @@ export function incomingTurns(handle, signal, report) {
         return;
       }
       const group = batch ?? {peer,items:[]};
+      // Edits and new messages reset only the silence window, never this deadline.
+      if (!batch) group.deadline=setTimeout(()=>flush(group),15000);
       group.delay = delay;
       collecting.set(peer, group);
       group.items.push(item);
       waiting.set(messageId,group);
-      schedule(group);
+      if (group.items.length>=32) flush(group);
+      else schedule(group);
     }
   };
 }

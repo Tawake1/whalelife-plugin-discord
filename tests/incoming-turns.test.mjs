@@ -31,7 +31,7 @@ function fixture(t) {
       finished:() => {}, cleanup:() => {}}, mode, delay);
   }
   t.after(() => { controller.abort(); for (const row of groups) row.finish(); assert.deepEqual(errors,[]); });
-  return {add,groups,questions,controller};
+  return {add,groups,questions,controller,busy:scheduler.busy};
 }
 
 test('按到达时间重置私信窗口；重复包不延长等待，慢图不拆开追问', async t => {
@@ -126,4 +126,57 @@ test('频道逐条计时，编辑不延长，删除不会卡住同一频道的�
   t.mock.timers.tick(1000);
   await settled();
   assert.deepEqual(heard,['new']);
+});
+
+test('主动互动等待同一会话全部回执，期间追发照常入队，其他频道空闲',async t=>{
+  const f=fixture(t);
+  const peer='guild:g:r';
+  for (const [id,sender] of [['1','a'],['2','a'],['3','b']]) f.add(id,{mode:'live',peer,sender});
+  await settled();
+  assert.deepEqual(f.groups.map(g=>g.inputs),[['1','2'],['3']]);
+  assert.ok(f.busy(peer));
+  assert.equal(f.busy('other'),false);
+  f.groups[0].finish();
+  await settled();
+  assert.ok(f.busy(peer));
+  f.groups[1].finish();
+  await settled();
+  assert.equal(f.busy(peer),false);
+});
+
+test('持续私信每 15 秒或 32 条按先到的边界提交，后续私信另起一批',async t=>{
+  const f=fixture(t);
+  for(let i=0;i<15;i++){
+    f.add('m'+i);
+    t.mock.timers.tick(1000);
+  }
+  await settled();
+  assert.equal(f.groups[0].inputs.length,15);
+  for(let i=0;i<33;i++) f.add('n'+i);
+  await settled();
+  assert.deepEqual(f.groups[1].inputs,Array.from({length:32},(_,i)=>'n'+i));
+  assert.equal(f.groups.length,2);
+  t.mock.timers.tick(1500);
+  await settled();
+  assert.deepEqual(f.groups[2].inputs,['n32']);
+});
+
+test('单条回复失败或连接中止时释放忙碌标志',async()=>{
+  const results=[Promise.withResolvers(),Promise.withResolvers()];
+  const c=new AbortController(),errors=[];
+  const turns=incomingTurns(()=>({receive(input){return results[input.messageId].promise;}}),c.signal,e=>errors.push(e));
+  const send=i=>turns.add({input:{messageId:i,peer:'dm:1'},prepare:()=>true,cleanup(){},finished(){}},'single',0);
+  send(0);
+  await settled();
+  assert.ok(turns.busy('dm:1'));
+  results[0].reject(Error('delivery'));
+  await settled();
+  assert.equal(errors.length,1);
+  assert.equal(turns.busy('dm:1'),false);
+  send(1);
+  await settled();
+  assert.ok(turns.busy('dm:1'));
+  c.abort();
+  assert.equal(turns.busy('dm:1'),false);
+  results[1].resolve({});
 });

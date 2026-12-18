@@ -1,14 +1,17 @@
 /*! SPDX-License-Identifier: AGPL-3.0-only. See LICENSE-ADDITIONAL. */
 import { addressesBot, reactionReply, snowflake } from './transport.mjs';
+import { voiceChannelIds } from './voice-channels.mjs';
 import { guildEmojis } from './guild-emoji.mjs';
 
-export const socialFlags = ['whisper','autoReact','voiceStatus','publicStatus','feedback','share','stickers','quietCall','pictures','activity','voiceSignals','memberChanges','textVoice'];
+export const socialFlags = ['whisper','autoReact','voiceStatus','publicStatus','feedback','share','stickers','quietCall','pictures','activity','voiceSignals','memberChanges','textVoice','naturalListening','callGestures','callMembers','callHistory','callLeave','callWait','callWrite','callInvite'];
 export const socialDefaults = {channels:[],from:'',to:'',...Object.fromEntries(socialFlags.map(k=>[k,false]))};
 
 export function socialFields(f, previous) {
   if (f.socialSettings !== '1') return previous;
+  const flags=Object.fromEntries(socialFlags.map(key=>[key,f['social_'+key] === 'on']));
+  if (!flags.naturalListening) flags.callGestures=false;
   return {
-    ...Object.fromEntries(socialFlags.map(key=>[key,f['social_'+key] === 'on'])),
+    ...flags,
     channels:[...new Set((f.socialChannels || '').trim().split(/[\s,，]+/).filter(Boolean))],
     from:f.socialFrom || '',to:f.socialTo || ''
   };
@@ -17,10 +20,14 @@ export function socialFields(f, previous) {
 export function validateSocial(config) {
   const s = config.social ?? socialDefaults;
   if (!Array.isArray(s.channels) || !s.channels.every(id=>snowflake(id) && config.channels.includes(id)) ||
-      s.channels.length > 32) throw Error('自主参与最多 32 个频道，请先将这些 ID 加入「消息接收 → 群聊」。');
+      s.channels.length > 32) throw Error('自主参与最多 32 个频道，请先将这些 ID 加入「频道与权限 → 文字频道」。');
   if (socialFlags.some(k=>typeof s[k] !== 'boolean')) throw Error('请检查社交与陪伴权限。');
+  if (s.callInvite && (!config.owner || !voiceChannelIds(config.callChannel).length))
+    throw Error('主动邀请通话需要先设置本人私信 ID 和「频道与权限 → 语音频道」。');
+  if (s.callHistory && !config.replyIntent)
+    throw Error('翻看近期消息需要 Message Content Intent，请到「频道与权限」开启接收消息内容。');
   if ((s.channels.length || s.pictures) && !config.replyIntent)
-    throw Error('自主参与和通话看图需要开启 Message Content Intent，再勾选「群聊」里的消息内容权限。');
+    throw Error('自主参与和通话看图需要开启 Message Content Intent，再勾选「频道与权限」里的消息内容权限。');
   if ((s.whisper || s.autoReact || s.publicStatus || s.voiceStatus || s.share || s.activity) && !config.owner) throw Error('请在「消息接收 → 私聊」填写允许私信的用户 ID。');
   if (s.activity && !config.callChannel && !config.channels?.length)
     throw Error('请先设置语音频道或群聊频道，以限定本人在线状态的来源。');
@@ -216,11 +223,17 @@ export function createSocial({ctx,run,signal,config,online}) {
     for (const room of groups.keys()) clearGroup(room);
     sent.clear();feedback.clear();bridge.clear();
   },{once:true});
-  async function wantsPicture(peer,speech,caption,abort) {
+  async function wantsPicture(peer,speech,caption,abort,allowed) {
     const {id}=await run.handle.context(peer);
+    if (!allowed()) return false;
     const result=await ask(id,'同一个人刚发了图片，又在通话里说了话。根据语境自行判断是否想让你看这张图。若在和旁人说话、没有关联或不确定，请不要看。只输出 JSON，字段 view 为布尔值。',
       {发言:speech.slice(0,800),图片附言:caption.slice(0,240)},abort);
     return result?.view===true;
+  }
+  async function considerListening(peer,prompt,data,abort) {
+    if (!settings.naturalListening || abort.aborted) return;
+    const {id}=await run.handle.context(peer);
+    return ask(id,prompt,data,abort);
   }
   async function considerMembers(peer,change,abort) {
     if (!settings.memberChanges || !available() || abort.aborted) return;
@@ -230,7 +243,7 @@ export function createSocial({ctx,run,signal,config,online}) {
     const text=cleanText(answer.value);
     if (text && text.length<=140) return {sessionId:id,text};
   }
-  return {considerMembers,ready,stickers,observe,reaction,wantsPicture,clearGroup,takeFeedback,
+  return {considerListening,considerMembers,ready,stickers,observe,reaction,wantsPicture,clearGroup,takeFeedback,
     notice:()=>notice,
     revise(room,id) {
       if (groups.get(room)?.lines.some(item=>item.id===id)) clearGroup(room);

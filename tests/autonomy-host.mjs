@@ -16,7 +16,7 @@ async function waitFor(check){
   for(let i=0;i<120;i++){ if(await check())return; await delay(100); }
   assert.fail('等待宿主事件超时');
 }
-test('真实自主性插件手动唤醒，在已绑定会话使用 Discord 工具并确认投递',async t=>{
+for (const invite of [false,true]) test('真实自主性插件手动唤醒 · '+(invite?'通话邀请和本人接听':'工具授权与私信投递'),async t=>{
   const root=await temporaryDirectory('whale-discord-autonomy-');
   const folder=join(root,'plugins/discord');
   await mkdir(join(folder,'data'),{recursive:true});
@@ -32,17 +32,20 @@ test('真实自主性插件手动唤醒，在已绑定会话使用 Discord 工�
     models:[{id:'chat',name:'Test',provider:'test',model:'test',type:'chat',enabled:true,context_window:32000}],model_bindings:{chat:'chat'}});
   await writeFile(join(root,'config/config.json'),JSON.stringify(config));
   await writeFile(join(folder,'data/config.json'),JSON.stringify({enabled:true,token:'mock',owner,persona:'whale',revision:'first',
-    channels:['100000000000000022'],social:{activity:true,voiceStatus:true,whisper:true,autoReact:true,stickers:true,publicStatus:true}}));
+    callChannel:'100000000000000033',ttsModel:'synth',sttModel:'speech',
+    channels:['100000000000000022'],social:{callInvite:invite,activity:true,voiceStatus:true,whisper:true,autoReact:true,stickers:true,publicStatus:true}}));
   await writeFile(join(folder,'index.ts'),`
     import {EventEmitter} from 'node:events';
     import {startPlugin} from './plugin.mjs';
     export function apply(ctx) {
-      const sent=[],presence=[];
-      ctx.provide('discord-test',{sent:()=>sent,presence:()=>presence});
+      const sent=[],presence=[],updates=[],rooms=[];
+      let client;
+      ctx.provide('discord-test',{sent:()=>sent,presence:()=>presence,updates:()=>updates,rooms:()=>rooms,click:d=>{client.emit('raw',{t:'INTERACTION_CREATE',d});}});
       return startPlugin(ctx,()=>{
-        const c=new EventEmitter();
+        const c=client=new EventEmitter();
         c.user={id:'${bot}',setPresence:p=>presence.push(p)};
         c.rest={get:async path=>path==='/sticker-packs'?{sticker_packs:[{stickers:[{name:'晚安',id:'100000000000000014'}]}]}:[],
+          patch:async(path,{body})=>{updates.push(body);},
           post:async(path,{body})=>{
             if(path==='/users/@me/channels')return {id:'100000000000000003',type:1,recipients:[{id:body.recipient_id}]};
             if(!path.startsWith('/channels/'))return {id:'100000000000000004'};
@@ -50,13 +53,21 @@ test('真实自主性插件手动唤醒，在已绑定会话使用 Discord 工�
             return {id:'100000000000000005',channel_id:path.split('/')[2]};
           }};
         c.channels={cache:new Map([['100000000000000022',{guild:{id:'g'}}]])};
+        c.channels.fetch=async id=>({id,type:2,guild:{id:'g',available:true,voiceStates:{cache:new Map([
+          ['${owner}',{id:'${owner}',channelId:id}]])}},permissionsFor:()=>({has:()=>true})});
+        const voice={id:'100000000000000033',type:2,guild:{available:true,voiceStates:{cache:new Map()}},permissionsFor:()=>({has:()=>true})};
+        voice.guild.id='100000000000000044';
+        c.channels.cache.set(voice.id,voice);
         c.login=async()=>{
           c.emit('raw',{t:'READY',d:{user:{bot:true,id:c.user.id}}});
           c.emit('raw',{t:'PRESENCE_UPDATE',d:{guild_id:'g',user:{id:'${owner}'},status:'idle',activities:[{type:0,name:'模拟游戏'}]}});
         };
         c.destroy=async()=>{};
         return c;
-      });
+      },fetch,async()=>({connectRoom(channel){
+        rooms.push(channel.id);
+        return {ready:async()=>{},onSpeaker(){},isPlaying:()=>false};
+      }}));
     }`);
   const app=await boot(root);
   t.after(()=>app.close());
@@ -72,7 +83,7 @@ test('真实自主性插件手动唤醒，在已绑定会话使用 Discord 工�
   const service=app.runtime.services.get('discord-test').value;
   const state=async()=> (await request('autonomy/state')).json();
   const outputs=[],offered=new Set();
-  const tasks=[['discord_get_voice_status',{}],['discord_send_sticker',{}],['discord_send_message',{text:'模拟悄悄话'}],
+  const tasks=[['discord_get_voice_status',{}],['discord_send_sticker',{}],invite?['discord_invite_call',{text:'想跟我聊两句吗？'}]:['discord_send_message',{text:'模拟悄悄话'}],
     ['discord_send_message',{text:'重复不应送达'}],['discord_set_presence',{status:'idle'}],['discord_get_activity',{}]];
   let step=0;
   app.llm.chat=async input=>{
@@ -84,7 +95,7 @@ test('真实自主性插件手动唤醒，在已绑定会话使用 Discord 工�
     if(step>tasks.length)return {text:'结束',toolCalls:[],usage:{}};
     return {text:'',toolCalls:[{id:'call_'+(++step),name,arguments:JSON.stringify(args)}],usage:{}};
   };
-  await waitFor(async()=> (await (await request('discord/settings')).text()).includes('已开放 6 项工具'));
+  await waitFor(async()=> (await (await request('discord/settings')).text()).includes('已开放 '+(invite?7:6)+' 项工具'));
   const check=await request('discord/autonomy-check',new URLSearchParams(form));
   assert.match((await check.json()).message,/会话和人格匹配/);
   assert.equal((await service.sent()).length,0);
@@ -93,7 +104,7 @@ test('真实自主性插件手动唤醒，在已绑定会话使用 Discord 工�
   await waitFor(async()=>['completed','failed','interrupted'].includes((await state()).runs.at(0)?.phase));
   const result=(await state()).runs.at(0);
   assert.equal(result.phase,'completed',JSON.stringify([result,outputs]));
-  assert.equal([...offered].filter(n=>n.startsWith('discord_')).length,6);
+  assert.equal([...offered].filter(n=>n.startsWith('discord_')).length,invite?7:6);
   assert.match(outputs[0],/未通话/);
   assert.match(outputs[1],/晚安/);
   assert.match(outputs[2],/sent/);
@@ -102,6 +113,19 @@ test('真实自主性插件手动唤醒，在已绑定会话使用 Discord 工�
   assert.match(outputs[5],/模拟游戏/);
   const messages=await service.sent();
   assert.equal(messages.length,1);
-  assert.equal(messages[0].body.content,'模拟悄悄话');
+  if (invite) {
+    assert.match(messages[0].body.content,/想跟我聊两句吗？/);
+    const [go,accept,decline]=messages[0].body.components[0].components;
+    assert.deepEqual(go,{type:2,style:5,label:'前往语音房',url:'https://discord.com/channels/100000000000000044/100000000000000033'});
+    assert.deepEqual([accept.label,decline.label],['接听','暂不']);
+    assert.deepEqual(await service.rooms(),[]);
+    const click={type:3,id:'100000000000000008',application_id:bot,user:{id:owner},token:'fake',
+      data:{component_type:2,custom_id:accept.custom_id},channel_id:'100000000000000003',
+      message:{author:{id:bot},id:'100000000000000005',content:messages[0].body.content}};
+    await service.click(click);
+    await waitFor(async()=> (await service.updates()).length>0);
+    assert.match((await service.updates())[0].content,/已接通/);
+    assert.deepEqual(await service.rooms(),['100000000000000033']);
+  } else assert.equal(messages[0].body.content,'模拟悄悄话');
   assert.equal((await service.presence())[0].status,'idle');
 });

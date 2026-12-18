@@ -3,7 +3,7 @@
  */
 import timers from 'node:timers/promises';
 import { emojiReaction, renderEmojis } from './guild-emoji.mjs';
-import { replyBubbles } from './bubbles.mjs';
+import { bubbleDelay, replyBubbles } from './bubbles.mjs';
 import { createHash } from 'node:crypto';
 
 export const snowflake = value => typeof value === 'string' && /^[1-9]\d{16,19}$/.test(value);
@@ -299,6 +299,7 @@ async function sendParts(rest, message, config, account, signal, channels, makeA
       const result = await rest.post(path, {...options, signal});
       if (!snowflake(result?.id) || result.channel_id !== channelId) throw Error('Discord 投递未确认');
       trace.confirmed++;
+      bubbles?.invitation?.confirmed(channelId,result.id);
       bubbles?.confirmed?.(message.peer,channelId,result.id,options.body.content ?? message.text);
     } catch (error) {
       if (!rejected(error)) trace.state = 'uncertain';
@@ -307,7 +308,13 @@ async function sendParts(rest, message, config, account, signal, channels, makeA
     }
   }
   const sticker = !receipt && !message.transient && !makeAudio && stickerReply(bodyText);
-  if (sticker) parts=['[贴纸：'+sticker[1]+']'];
+  if (sticker) parts=[(bubbles?.language==='en'?'[Sticker: ':'[贴纸：')+sticker[1]+']'];
+  if (bubbles?.invitation) {
+    trace.state='sending';
+    trace.total=1;
+    await post({body:{...envelope(0),content:message.text,components:bubbles.invitation.components()}});
+    return;
+  }
   if (sticker && bubbles?.stickers?.has(sticker[1])) {
     trace.format='sticker';
     trace.total=1;
@@ -345,7 +352,7 @@ async function sendParts(rest, message, config, account, signal, channels, makeA
   trace.confirmed = receipt?.confirmed ?? 0;
   for (let index = receipt?.confirmed ?? 0; index < parts.length; index++) {
     if (receipt) {
-      if (index) await timers.setTimeout(receipt.minMs + Math.random() * (receipt.maxMs - receipt.minMs),undefined,{signal});
+      if (index) await timers.setTimeout(bubbleDelay(receipt),undefined,{signal});
       signal.throwIfAborted();
       await bubbles.store.save(receiptPath,{...receipt,pending:true});
     }

@@ -47,10 +47,13 @@ export function createDialogue(speakers) {
     history.push({at:Date.now(), speaker:sender ? label(sender) : '鲸鲸', text:text.slice(-400)});
     if (history.length > 6) history.shift();
   }
+  function listening(sender,speech) {
+    return {在场人数:ids.length,开口者:label(sender),刚听到:speech.slice(-1200),
+      近期发言:history.filter(line=>Date.now()-line.at<90_000).map(({speaker,text})=>[speaker,text])};
+  }
   function snapshot(playback, sender, speech, names) {
     return {
-      在场人数:ids.length, 称呼:names, 正在回答:label(playback.sender), 开口者:label(sender),
-      近期发言:history.filter(line=>Date.now()-line.at<90_000).map(({speaker,text})=>[speaker,text]),
+      ...listening(sender,speech), 称呼:names, 正在回答:label(playback.sender),
       已讲完:playback.parts.slice(0,playback.index).join('').slice(-400),
       当前句:playback.parts[playback.index].slice(0,800),
       后文:playback.parts.slice(playback.index+1).join('').slice(0,400),
@@ -77,7 +80,7 @@ export function createDialogue(speakers) {
       + JSON.stringify({...pending.data,当前发言人:sender ? label(sender) : undefined}) + '\n';
     return hint.length+text.length <= 16000 ? hint+text : text;
   }
-  return {remember,snapshot,ended,annotate,clear};
+  return {remember,listening,snapshot,ended,annotate,clear};
 }
 
 export async function judgeFloor(ctx, model, data, lifetime, timeout = 2500) {

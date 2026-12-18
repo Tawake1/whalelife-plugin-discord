@@ -1,15 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { connectionMood } from '../settings-theme.mjs';
-import { setupPage } from '../settings.mjs';
+import { connectionMood, requiresReconnect, callSetupChecks } from '../settings-theme.mjs';
+import { setupPage, companionMode, companionFields } from '../settings.mjs';
 import { socialDefaults } from '../social.mjs';
 
-function render() {
+function render(firstRun=false) {
   const paths = new Map();
   setupPage({web:{page:(route, handler)=>paths.set(route,handler),api(){}}}, {
     state:()=>({
-      config:{enabled:true,token:'example-secret',social:socialDefaults,imageModel:'demo',imageLimitsMiB:{}},
+      firstRun,config:{enabled:true,token:'example-secret',social:socialDefaults,imageModel:'demo',imageLimitsMiB:{}},
       personas:[],imageModels:[{id:'demo',name:'<example>'}],online:true
     })
   });
@@ -107,6 +107,7 @@ test('侧栏、标题和常用设置复用装饰图标，动效仅限允许动�
   const nav=html.match(/<nav id="settings-nav"[\s\S]*?<\/nav>/)[0];
   const entries=[...nav.matchAll(/<a href="#([\w-]+)"[^>]*>(<svg class="nav-icon"[\s\S]*?<\/svg>)/g)];
   assert.equal(entries.length,9);
+  assert.doesNotMatch(nav,/href="#image-limits"/);
   const motions=new Set();
   for (const [,id,icon] of entries) {
     assert.match(icon,/aria-hidden="true"/);
@@ -115,8 +116,9 @@ test('侧栏、标题和常用设置复用装饰图标，动效仅限允许动�
     const parts=[...icon.matchAll(/class="glyph (\w+)"/g)];
     assert.ok(parts.length,id);
     for (const [,part] of parts) {
-      const rule=html.split('.nav-icon .'+part+' { --gesture:')[1]?.split(';')[0].split('}')[0];
+      const rule=html.split('.nav-icon .'+part+' { --gesture:')[1]?.split(';')[0].split('}')[0].trim();
       if (part==='sun') assert.equal(rule,'dc-sun .88s ease-in-out');
+      else if (part==='shield') assert.equal(rule,'hub-lift .42s ease');
       else assert.match(rule,/^dc-\w+ \.[456]\d?s ease-(in-)?out\s*$/);
       const name=rule.split(' ')[0];
       motions.add(name);
@@ -126,6 +128,61 @@ test('侧栏、标题和常用设置复用装饰图标，动效仅限允许动�
   assert.ok(motions.size>=9);
   assert.match(html,/@media \(prefers-reduced-motion:no-preference\) \{\s*:is\(a,button\):focus-visible > \.nav-icon \.glyph/);
   assert.match(html,/@media \(hover:hover\) \{\s*:is\(a,button\):hover > \.nav-icon \.glyph/);
+});
+
+test('频道与权限整枚盾牌沿用工具栏的抬升，内部井号仍独立摇摆',()=>{
+  const {html}=render();
+  const icon=html.match(/<a href="#channel-hub"[^>]*>(<svg class="nav-icon".*?<\/svg>)/)[1];
+  assert.match(icon,/<g class="glyph shield"><path [^>]*\/><path class="glyph hash" [^>]*\/><\/g>/);
+  assert.match(html,/#hub-permissions svg,\.nav-icon \.shield \{ --gesture:hub-lift \.42s ease \}/);
+  assert.match(html,/\.nav-icon \.hash \{ --gesture:dc-rock \.5s ease-in-out \}/);
+});
+
+test('侧栏小鲸鱼在指针移入时播放一次，减少动效时保持静止',()=>{
+  const {html}=render();
+  const logo=html.match(/<svg class="brand-whale"[^>]*>[\s\S]*?<\/svg>/)[0];
+  assert.match(logo,/aria-hidden="true"/);
+  assert.equal(logo.split('class="whale-bubbles"')[1].match(/<circle /g).length,2);
+  const motion=html.split('@media (prefers-reduced-motion:no-preference) {\n  .brand-whale[data-splash]')[1].split('\n}')[0];
+  for (const part of ['surface','tail','spout','blink','bubble']) assert.ok(motion.includes('animation:dc-'+part));
+  assert.doesNotMatch(motion,/infinite/);
+  assert.match(html,/whale.addEventListener\('pointerenter',[^}]+if \(!reduced.matches\)/);
+  assert.match(html,/whale.addEventListener\('animationend',finish\)/);
+  assert.match(html,/whale.addEventListener\('animationcancel',finish\)/);
+});
+
+test('鲸鱼上浮时保持水平，尾尖上下摆动且尾根固定',()=>{
+  const {html}=render();
+  const lift=html.split('@keyframes dc-surface {')[1].split('\n  }')[0];
+  assert.match(lift,/translateY/);
+  assert.doesNotMatch(lift,/rotate/);
+  const tail=html.split('@keyframes dc-tail {')[1].split('\n  }')[0];
+  const idle=html.match(/class="whale-tail"[^>]* d="([^"]+)"/)[1];
+  const frames=[...tail.matchAll(/d:path\("([^"]+)"\)/g)].map(m=>m[1]);
+  for (const path of [idle,...frames]) {
+    assert.match(path,/^M8 23C.* 11 20L14 23Z$/);
+    assert.equal(path.replace(/[^A-Z]/g,''),'MCLCLZ');
+  }
+  const tipY=path=>Number(path.split('L')[0].split(' ').at(-1));
+  assert.ok(frames.some(p=>tipY(p)>tipY(idle)) && frames.some(p=>tipY(p)<tipY(idle)));
+});
+
+test('喷水口随鲸鱼上浮，两股水柱先收拢再错峰喷开',()=>{
+  const {html}=render();
+  const idle=html.match(/class="whale-spout" d="([^"]+)"/)[1];
+  const spout=html.split('@keyframes dc-spout {')[1].split('\n  }')[0];
+  const frames=[...spout.matchAll(/d:path\("([^"]+)"\)/g)].map(m=>m[1]);
+  const tips=[idle,...frames].map(path=>{
+    const jets=path.split('M').slice(1);
+    assert.deepEqual(jets.map(j=>j.split('C')[0]),['21 9','20 9']);
+    return jets.map(j=>Number(j.split(' ').at(-1)));
+  });
+  const peaks=tips[0].map((_,i)=>{
+    const y=tips.map(pair=>pair[i]);
+    assert.ok(y[1]>y[0] && Math.min(...y)<y[0]);
+    return y.indexOf(Math.min(...y));
+  });
+  assert.ok(peaks[0]<peaks[1]);
 });
 
 test('图片识别的太阳在框内斜向右上移动，隐藏换位后再从山后斜升',()=>{
@@ -167,7 +224,6 @@ test('固定 Discord 蓝紫配色，不再读取旧偏好，在线灯尊重减�
   assert.match(html,/:root \{[^}]*--accent:#b3b5ff;/);
   assert.doesNotMatch(html,/choose-theme|theme-dialog|data-swatch|data-theme|whalelife\.discord\.theme|setupTheme/);
   assert.match(html,/@media\(prefers-reduced-motion:no-preference\)\s*\{\s*\.live-dot\[data-online=true\][^{]*\{\s*animation:dc-breathe/);
-  assert.match(html,/#callVolume\[data-hot\][^{]*\{[^}]*linear-gradient/);
 });
 
 test('原生下拉菜单从控件边缘滑出，向上打开时翻转，文字始终不透明',()=>{
@@ -181,4 +237,411 @@ test('原生下拉菜单从控件边缘滑出，向上打开时翻转，文字�
   assert.match(picker,/select:open::picker\(select\) \{\s*--dc-retract:0%/);
   assert.match(picker,/@starting-style \{ select:open::picker\(select\) \{ --dc-retract:100%/);
   assert.doesNotMatch(picker,/opacity|scaleY/);
+});
+
+test('通话音量沿用原生滑块，百分比浮层跟随圆点、拖动和键盘焦点',()=>{
+  const {html}=render();
+  assert.match(html,/<div class="volume-slider">\s*<input id="callVolume" name="callVolume" type="range" min="10" max="200"/);
+  assert.match(html,/<output id="volume-value" for="callVolume">100%<\/output>/);
+  assert.match(html,/\.volume-slider:is\(\[data-thumb\],\[data-drag\],:has\(:focus-visible\)\) #volume-value/);
+  assert.match(html,/\.volume-slider\[data-drag\] #callVolume \{ cursor:grabbing/);
+  const motion=html.split('@media(forced-colors:none) and (prefers-reduced-motion:no-preference) {')[1].split('\n}')[0];
+  assert.match(motion,/\.interactive \.volume-slider::before \{ transition:height/);
+});
+
+test('100% 以内音量读数采用主题浅色，轨道保留原蓝紫色，超过后渐变到紫粉和暖橙',()=>{
+  const {html}=render();
+  const css=html.split('@media(forced-colors:none) {').at(-1).split('@media(forced-colors:none) and')[0];
+  assert.match(css,/transparent var\(--point\),var\(--edge\) var\(--point\)/);
+  assert.match(css,/--blurple:#5865f2/);
+  assert.match(css,/var\(--blurple\) var\(--normal-point\),var\(--pink\),var\(--high\)/);
+  assert.doesNotMatch(css,/background-clip:text|\[data-upper\][^{]*\{[^}]*linear-gradient/);
+  assert.match(css,/#volume-value \{[^}]*color:var\(--accent\)/);
+  assert.match(css,/#volume-value \{ color:color-mix\(in srgb,var\(--accent\),var\(--pink\) var\(--mix\)\)/);
+  assert.match(css,/color-mix\(in srgb,var\(--pink\),var\(--high\) var\(--mix\)\)/);
+  assert.match(html,/readout.value = value;\s*callVolume.setAttribute\('aria-valuetext',value\)/);
+});
+
+test('连接状态只改变 Bot 连接页的鲸鱼插画，侧栏图标保持原样',()=>{
+  const {html}=render();
+  assert.match(html,/<div class="brand"><svg class="brand-whale"/);
+  assert.doesNotMatch(html,/whale-headset|whale-wait|whale-sleep|querySelector\('\.brand'\)\.dataset\.mood/);
+  assert.match(html,/<div class="welcome" data-mood="online">/);
+  assert.match(html,/welcome\.dataset\.mood = id/);
+  assert.match(html,/\[data-mood=call\] \.signal/);
+});
+
+test('分段模拟和音量试听的操作不提交表单，示例内容只写入纯文本',()=>{
+  const {html}=render();
+  for (const id of ['preview-bubbles','bubble-skip','volume-sample'])
+    assert.match(html,new RegExp('<button [^>]*type="button" id="'+id+'"'));
+  const chat=html.split('function previewBubbles()')[1].split('</script>')[0];
+  assert.match(chat,/row\.textContent = parts\[list\.childElementCount\]/);
+  assert.doesNotMatch(chat,/innerHTML/);
+  assert.match(html,/首次试听会调用 TTS，可能产生费用/);
+});
+
+test('三处频道选择与逐项撤销使用独立弹窗，不触发表单提交',()=>{
+  const {html}=render();
+  for (const id of ['channels','callChannel','socialChannels']) {
+    assert.ok(html.includes('data-picker="'+id+'"'));
+    assert.ok(html.includes('id="'+id+'" name="'+id+'"'));
+  }
+  assert.match(html,/<button id="review-edits" type="button"/);
+  assert.match(html,/<button type="button" id="picker-apply"/);
+  assert.match(html,/<dialog id="edit-review"/);
+  assert.match(html,/<dialog id="channel-picker"/);
+});
+
+test('开关双向拉伸和保存对勾尊重减少动态效果，静态模式仍保留对勾',()=>{
+  const {html}=render();
+  const styles=html.match(/<style>([\s\S]*?)<\/style>/)[1];
+  const motion=styles.split('@media(prefers-reduced-motion:no-preference) {')
+    .find(block=>block.includes('@keyframes draw-check'))?.split('\n}')[0];
+  assert.ok(motion);
+  assert.match(motion,/transition-property:left,right/);
+  assert.match(motion,/transition-delay:0s,\.036s/);
+  assert.match(motion,/input:checked::before \{ transition-delay:\.036s,0s/);
+  assert.match(motion,/animation:draw-check/);
+  assert.match(html,/保存更改<svg class="save-check" aria-hidden="true"/);
+  assert.match(styles,/\[data-kind=saved\] \.save-check \{ display:block/);
+  assert.match(styles,/@media\(forced-colors:active\) \{ \.check input \{ appearance:auto/);
+});
+
+test('频道与权限紧邻 Bot 连接，名单仍共用原字段，语音好友与聊天行为留在原页',()=>{
+  const {html}=render();
+  const body=html.slice(html.indexOf('<main>'));
+  const nav=body.match(/<nav id="settings-nav"[\s\S]+?<\/nav>/)[0];
+  assert.match(nav,/<a href="#channel-hub"><svg[^]*?<\/svg>频道与权限<\/a>/);
+  assert.match(nav,/#connection"[\s\S]+?#channel-hub"[\s\S]+?#access"/);
+  const hub=body.match(/<section id="channel-hub">[\s\S]+?<\/section>/)[0];
+  for (const name of ['channels','socialChannels','callChannel','replyIntent','inheritThreads']) {
+    assert.ok(hub.includes('name="'+name+'"'));
+    assert.equal(body.split('name="'+name+'"').length,2);
+  }
+  for (const tab of ['channel-hub','channel-voice']) assert.ok(hub.includes('data-pane="'+tab+'"'));
+  assert.doesNotMatch(hub,/name="(?:callGuest|channelMerge|callVolume)"/);
+  assert.match(hub,/可能产生费用/);
+});
+
+test('旧语音配置映射三种陪伴模式，安静优先，保存其他选项保留原延时',()=>{
+  const old={social:{...socialDefaults,quietCall:true},callTopicSeconds:60};
+  assert.equal(companionMode(old),'quiet');
+  assert.deepEqual(companionFields({companionMode:'quiet'},old),old);
+  assert.equal(companionMode({social:socialDefaults,callTopicSeconds:60}),'active');
+  assert.equal(companionMode({social:socialDefaults,callTopicSeconds:0}),'normal');
+  assert.equal(companionMode({}),'normal');
+  assert.equal(companionFields({socialSettings:'1',social_quietCall:'on',callTopicSeconds:'30'},old).social.quietCall,true);
+  assert.equal(companionFields({callTopicSeconds:'15'},old).callTopicSeconds,15);
+});
+
+test('主动陪伴仅接受已有时间档位，其余模式忽略隐藏的等待值',()=>{
+  const previous={social:socialDefaults,callTopicSeconds:30};
+  for (const seconds of [15,30,60,120,300]) {
+    const saved=companionFields({companionMode:'active',callTopicSeconds:String(seconds),socialSettings:'1',social_quietCall:'on'},previous);
+    assert.equal(saved.social.quietCall,false);
+    assert.equal(saved.callTopicSeconds,seconds);
+  }
+  for (const value of [undefined,'0','12','-1','NaN'])
+    assert.throws(()=>companionFields({companionMode:'active',callTopicSeconds:value},previous),/等待时间/);
+  assert.throws(()=>companionFields({companionMode:'invalid'},previous),/陪伴模式/);
+  for (const mode of ['quiet','normal']) {
+    const saved=companionFields({companionMode:mode,callTopicSeconds:'15'},previous);
+    assert.equal(saved.callTopicSeconds,0);
+    assert.equal(saved.social.quietCall,mode==='quiet');
+  }
+});
+
+test('语音模式取代安静开关，频道列表内直接筛选异常',()=>{
+  const body=render().html.split('<main>')[1];
+  assert.doesNotMatch(body,/name="social_quietCall"|data-pane="channel-check"/);
+  assert.match(body,/id="companionMode" name="companionMode"/);
+  assert.match(body,/value="normal" selected>正常聊天/);
+  assert.match(body,/value="300" selected>安静 5 分钟后/);
+  assert.match(body,/id="hub-issues" aria-pressed="false">仅看异常/);
+});
+
+test('主动搭话气泡保留原轮廓，直接开关并保留首次确认，三个点按顺序亮起',()=>{
+  const {html}=render();
+  const script=html.match(/<script>([\s\S]*?)<\/script>/)[1];
+  const body=html.slice(html.indexOf('<main>'));
+  assert.match(body,/id="social-channel-count" role="status"/);
+  assert.match(body,/href="#channel-hub">管理频道/);
+  assert.match(script,/voice \? null : el\('button','hub-bubble'\)/);
+  assert.match(script,/bubble\.setAttribute\('role','switch'\)/);
+  assert.match(script,/bubble\.setAttribute\('aria-checked',String\(enabled\)\)/);
+  assert.match(script,/if \(on && bubble\.getAttribute\('aria-disabled'\) === 'true'\)/);
+  assert.match(script,/consent\.querySelector\('\.primary'\)\.onclick/);
+  assert.match(body,/id="hub-consent-info"[^>]*>.*?可能产生费用。请先告知频道成员/);
+  assert.doesNotMatch(html,/hub-gear|hub-drawer|hub-copy|navigator\.clipboard\.writeText\(row\.id\)/);
+  const svg=script.match(/bubble\.innerHTML = ([\s\S]+?)<\/svg>/)[1];
+  assert.ok(svg.includes('M4 3h16a2 2 0 0 1 2 2v11a2 2 0 0 1-2 2H9l-6 4V5a2 2 0 0 1 1-2Z'));
+  assert.deepEqual([...svg.matchAll(/<circle cx="(\d+)"/g)].map(match=>match[1]),['8','12','16']);
+  const motion=html.split('@media(prefers-reduced-motion:no-preference) {').find(block=>block.includes('@keyframes hub-wiggle'));
+  assert.ok(motion);
+  for (const action of ['hover','focus-visible']) {
+    assert.ok(motion.includes('[data-enabled=false]:'+action+' svg { animation:hub-wiggle'));
+    assert.ok(motion.includes('[data-enabled=true]:'+action+' circle { animation:hub-pulse'));
+  }
+  assert.match(motion,/circle:nth-of-type\(2\) \{ --phase:\.17s/);
+  assert.match(motion,/circle:nth-of-type\(3\) \{ --phase:\.34s/);
+});
+
+test('权限明细默认收起，支持按异常行查看或整页核对',()=>{
+  const {html}=render();
+  assert.match(html,/id="hub-permissions" aria-expanded="false" aria-controls="hub-list" aria-label="查看权限"/);
+  assert.match(html,/let showPermissions = false/);
+  assert.match(html,/warning\.hidden = !reason \|\| showPermissions/);
+  assert.match(html,/warning\.addEventListener\('click',\(\)=>expand\(details\.inert\)\)/);
+  assert.match(html,/for \(const ref of displayed\.values\(\)\) ref\.expand\(showPermissions\)/);
+  assert.match(html,/在讨论串中发送消息/);
+});
+
+test('权限与刷新图标有可搜索的名称，切换权限时保留图标，动效遵循系统偏好',()=>{
+  const {html}=render();
+  assert.match(html,/id="hub-refresh" aria-label="刷新频道列表">\s*<svg[^>]*aria-hidden="true"/);
+  assert.match(html,/permissionsButton\.setAttribute\('aria-label',showPermissions \? ui\('收起权限'\) : ui\('查看权限'\)\)/);
+  assert.doesNotMatch(html,/permissionsButton\.textContent\s*=/);
+  assert.match(html,/textContent\.trim\(\) \|\| el\.getAttribute\('aria-label'\)/);
+  assert.match(html,/@media\(prefers-reduced-motion:no-preference\) \{\s*@keyframes hub-lift/);
+  assert.match(html,/\.hub-tool:hover :is\(svg,\.hub-tick\)/);
+  assert.match(html,/matchMedia\('\(prefers-reduced-motion: no-preference\)'\)\.matches\) \{\s*refresh\.querySelector\('svg'\)\.animate/);
+});
+
+test('自然倾听和文字区反馈分别授权，旧配置与新安装都默认关闭',async()=>{
+  const {configFromSaved}=await import('../plugin.mjs');
+  for (const saved of [{},{social:{stickers:true,textVoice:true}}]) {
+    const {social}=configFromSaved(saved);
+    assert.equal(social.naturalListening,false);
+    assert.equal(social.callGestures,false);
+  }
+  const enabled=companionFields({socialSettings:'1',social_naturalListening:'on',companionMode:'normal'},{}).social;
+  assert.equal(enabled.naturalListening,true);
+  assert.equal(enabled.callGestures,false);
+  const {html}=render();
+  assert.match(html,/name="social_naturalListening" type="checkbox"/);
+  assert.match(html,/name="social_callGestures" type="checkbox"/);
+  assert.match(html,/能查看文字区的人即使没进通话也可能看到/);
+});
+
+test('连接与排查只用一个面板，初始不展示发言轨迹和空列表，也不在社交子页常驻横幅',()=>{
+  const {html}=render();
+  const diag=html.match(/<section id="diagnostics">([\s\S]*?)<\/section>/)[1];
+  assert.equal(diag.match(/class="card\b/g).length,1);
+  assert.equal(diag.match(/class="diag-row"/g).length,3);
+  assert.match(diag,/id="diag-trace" hidden/);
+  assert.match(diag,/id="delivery-details" hidden/);
+  assert.match(diag,/aria-expanded="false" aria-controls="delivery-details" hidden/);
+  assert.doesNotMatch(html,/她进来了，但没回我|class="notice"/);
+  assert.match(html,/判断可能产生模型费用/);
+});
+
+test('社交权限和切入、切出安静陪伴需要重连提示，普通与主动互切、调节延时等无需提示',()=>{
+  for (const name of ['socialFrom','socialTo','socialChannels','social_naturalListening','social_callInvite'])
+    assert.ok(requiresReconnect({name}),name);
+  for (const name of ['callVolume','reactions','callJudge','callTopicSeconds','callInterrupt'])
+    assert.equal(requiresReconnect({name}),false,name);
+  const mode=(before,value)=>requiresReconnect({name:'companionMode',value,
+    options:['quiet','normal','active'].map(v=>({value:v,defaultSelected:v===before}))});
+  assert.ok(mode('quiet','active'));
+  assert.ok(mode('normal','quiet'));
+  assert.equal(mode('normal','active'),false);
+  assert.equal(mode('active','normal'),false);
+});
+
+test('单图上限与识图共用子导航，每个模型仍有独立保存表单',()=>{
+  const {html}=render();
+  const vision=html.match(/<section id="vision">([\s\S]*?)<\/section>/)[1];
+  assert.match(vision,/href="#image-limits">单图上限/);
+  assert.match(vision,/class="card image-report" hidden/);
+  assert.match(vision,/<details class="card interactions" id="vision-advanced">[\s\S]*name="imageReasoning"[\s\S]*name="imageTimeout"/);
+  assert.doesNotMatch(vision,/<form/);
+  assert.match(html,/<\/section><\/form>\s*<div id="image-limits"[^>]*>\s*<form class="limit" method="post" action="\/plugins\/discord\/image-limit">/);
+});
+
+test('通话准备核对四项配置，格式错误和缺失模型不能标成齐全',()=>{
+  const owner='100000000000000001';
+  const model={value:'ok',selectedOptions:[{textContent:'示例模型'}]};
+  const empty={value:''};
+  const full=callSetupChecks(' '+owner+' ',['a','b'],'',model,model);
+  assert.deepEqual(Object.values(full).map(x=>x[0]),[true,true,true,true]);
+  assert.deepEqual(full.owner,[true,owner]);
+  assert.deepEqual(full.callChannel,[true,'已选 2 个频道']);
+  assert.deepEqual(full.input,[true,'示例模型']);
+  const missing=callSetupChecks('123',[],'请核对 ID',empty,empty);
+  assert.deepEqual(Object.values(missing).map(x=>x[0]),[false,false,false,false]);
+  assert.equal(missing.callChannel[1],'请核对 ID');
+  assert.deepEqual(callSetupChecks(owner,[],'',empty,model).callChannel,[false,'尚未选择']);
+});
+
+test('通话工具折叠时保留五项授权和费用提醒，私聊计时控件保持表单字段',()=>{
+  const {html}=render();
+  const tools=html.match(/<details class="card interactions" id="call-tools">([\s\S]*?)<\/details>/)[1];
+  assert.match(tools,/已开启 0\/5/);
+  assert.match(tools,/可能增加费用。回复全房可听/);
+  assert.deepEqual([...tools.matchAll(/name="social_(call\w+)"/g)].map(m=>m[1]),
+    ['callMembers','callHistory','callWrite','callLeave','callWait']);
+  assert.match(html,/<div id="dm-timing">[\s\S]*?name="dmQuietMs"[\s\S]*?id="try-quiet"/);
+});
+
+test('新装私聊只按换行分段，组队默认叫名，升级保留旧值和显式选择',async()=>{
+  const {configFromSaved,validate}=await import('../plugin.mjs');
+  const {bubbleDefaults,replyBubbles}=await import('../bubbles.mjs');
+  const fresh=validate(configFromSaved({}));
+  assert.deepEqual(fresh.bubbles,{scope:'dm',rule:'line',pattern:'',limit:150,minMs:800,maxMs:1600});
+  const reply='好呀！一起去吗？\n我等你。';
+  assert.deepEqual(replyBubbles(reply,'dm',fresh.bubbles),['好呀！一起去吗？','我等你。']);
+  assert.deepEqual(replyBubbles(reply,'guild',fresh.bubbles),[reply]);
+  assert.equal(fresh.callOnName,true);
+  assert.equal(fresh.dmQuietMs,1500);
+  assert.equal(fresh.autoImageLimits,true);
+  assert.equal(fresh.sttModel+fresh.ttsModel,'');
+  assert.deepEqual(configFromSaved(JSON.parse(JSON.stringify(fresh))),fresh);
+  const legacy=configFromSaved({enabled:false});
+  assert.equal(legacy.callOnName,false);
+  assert.deepEqual(legacy.bubbles,bubbleDefaults);
+  assert.equal(legacy.bubbles.scope,'off');
+  const custom={...bubbleDefaults,scope:'guild',limit:88,minMs:50};
+  const upgraded=configFromSaved({bubbles:custom,callOnName:false,dmQuietMs:400});
+  assert.deepEqual(upgraded.bubbles,custom);
+  assert.equal(upgraded.callOnName,false);
+  assert.equal(upgraded.dmQuietMs,400);
+});
+
+test('语音建议逐项检查可用接口，跳过已选、多选、无效配置，不返回密钥',async()=>{
+  const {voiceSuggestions}=await import('../plugin.mjs');
+  const ctx={models:{connection(id){
+    if(id==='missing') throw Error('unavailable');
+    return {type:id.slice(0,3),protocol:id==='ttsOld'?'other':'openai-compatible',api_key:'private'};
+  }}};
+  const stt=[{id:'missing'},{id:'stt1'}],tts=[{id:'ttsOld'},{id:'tts1'}];
+  assert.deepEqual(voiceSuggestions(ctx,{},stt,tts),{sttModel:'stt1',ttsModel:'tts1'});
+  assert.deepEqual(voiceSuggestions(ctx,{sttModel:'stale'},stt,tts),{sttModel:'',ttsModel:'tts1'});
+  assert.deepEqual(voiceSuggestions(ctx,{ttsModel:'tts1'},[...stt,{id:'stt2'}],tts),{sttModel:'',ttsModel:''});
+  assert.deepEqual(voiceSuggestions(ctx,{},[],[...tts,{id:'tts2'}]),{sttModel:'',ttsModel:''});
+});
+
+test('新装单图上限只认官方接口和确定的模型，手动、旧配置及未知模型各自独立',async()=>{
+  const {effectiveImageLimit}=await import('../images.mjs');
+  const {configFromSaved}=await import('../plugin.mjs');
+  const fresh=configFromSaved({});
+  const base={model:'gpt-4o',type:'chat',protocol:'openai-compatible',base_url:'https://api.openai.com/v1'};
+  const limit=(config,changes={})=>effectiveImageLimit(config,{connection:()=>({...base,...changes})},'vision');
+  assert.equal(limit(fresh),4);
+  assert.equal(limit(fresh,{model:'gpt-4.1-mini',base_url:base.base_url+'/'}),4);
+  assert.equal(limit(fresh,{model:'unknown',name:'gpt-4o'}),2);
+  assert.equal(limit(fresh,{base_url:'https://api.openai.com.example/v1'}),2);
+  assert.equal(limit(configFromSaved({imageModel:'vision'})),2);
+  assert.equal(limit({...fresh,imageLimitsMiB:{vision:1.5}}),1.5);
+  assert.equal(effectiveImageLimit(fresh,{},'missing'),2);
+});
+
+test('使用指南只渲染一份，新装置顶展开，升级后在常用设置下收起且不假定用户配置',()=>{
+  for (const firstRun of [true,false]) {
+    const {html}=render(firstRun);
+    assert.equal(html.match(/id="first-guide"/g)?.length,1);
+    const connection=html.match(/<section id="connection">([\s\S]+?)<\/section>/)[1];
+    const guide=connection.match(/<details [^>]*id="first-guide"[^>]*>[\s\S]*?<\/details>/)[0];
+    if (firstRun) {
+      assert.ok(connection.indexOf(guide)<connection.indexOf('id="token"'));
+      assert.match(guide,/id="first-guide" open>/);
+      assert.match(guide,/想先了解哪些功能？/);
+    } else {
+      assert.ok(connection.indexOf(guide)>connection.indexOf('class="shortcuts"'));
+      assert.match(guide,/id="first-guide">/);
+      assert.match(guide,/使用指南/);
+      assert.doesNotMatch(guide,/默认|已开启|先在下方/);
+    }
+    assert.match(guide,/<strong>所有功能随时都能在设置中开启。<\/strong>/);
+    assert.doesNotMatch(guide,/初次设置|<input|<select|<textarea|type="submit"| name=/);
+    assert.equal(guide.match(/<button /g)?.length,4);
+    for (const key of ['daily','voice','proactive','presence']) {
+      const step='step-'+key;
+      assert.ok(guide.includes('type="button" aria-controls="'+step+'" aria-pressed="'+(key==='daily')+'"'));
+      assert.ok(guide.includes('id="'+step+'"'+(key==='daily'?'':' hidden')+'>'));
+    }
+    assert.match(guide,/语音会交给模型处理，可能收费/);
+    assert.match(guide,/判断可能收费/);
+    assert.match(guide,/Presence Intent/);
+  }
+});
+
+test('自然倾听的反馈抽屉收起后才隐藏，关闭时立即清除子项授权',()=>{
+  const {html}=render();
+  assert.match(html,/foldOptions\(document\.getElementById\('listening-gestures'\),listening\.checked\)/);
+  assert.match(html,/if \(!listening\.checked\) gestures\.checked = false/);
+  assert.match(html,/#listening-gestures \{[^}]*justify-content:flex-end/);
+  const fold=html.slice(html.indexOf('function foldOptions('),html.indexOf('function setupRecommendations('));
+  assert.match(fold,/box\.inert = !open/);
+  assert.match(fold,/prefers-reduced-motion: no-preference/);
+  assert.match(fold,/animation\.onfinish = \(\)=>\{\s*box\.hidden = box\.inert/);
+});
+
+test('说明气泡从按钮一侧弹出，减少动态效果时保持静止',()=>{
+  const {html}=render();
+  assert.match(html,/tip\.style\.transformOrigin = .*below \? 'top' : 'bottom'/);
+  assert.match(html,/@media\(prefers-reduced-motion:no-preference\) \{\s*\.setting-tip:not\(\[hidden\]\) \{ animation:dc-tip-pop/);
+  assert.match(html,/@keyframes dc-tip-pop [\s\S]*?scale\(\.9\)[\s\S]*?scale\(1\.025\)[\s\S]*?scale\(1\)/);
+});
+
+test('联动字段和详情沿用双向抽屉，语音模型两行同时切换',()=>{
+  const {html}=render();
+  for (const id of ['listening-options','topic-delay','bubble-pattern-field','dm-timing'])
+    assert.ok(html.includes("foldOptions(document.getElementById('"+id+"')"));
+  assert.match(html,/foldOptions\(callJudge\.closest\('\.field'\),smart\)/);
+  assert.match(html,/foldOptions\(hide,false,200\);\s*foldOptions\(show,true,200\)/);
+  assert.match(html,/foldOptions\(details,open\)/);
+  assert.match(html,/foldOptions\(step,show\)/);
+  assert.match(html,/\.hub-fold\[inert\] \{ grid-template-rows:0fr/);
+  assert.match(html,/expand\(details\.inert\)/);
+});
+
+test('说明气泡先缩小再淡出，重新悬停会取消上一次收起',()=>{
+  const {html}=render();
+  const hints=html.slice(html.indexOf('function setupHints('));
+  assert.match(hints,/prefers-reduced-motion: reduce[\s\S]*?tip\.hidden = true;\s*return/);
+  assert.match(hints,/tip\.inert = true;[\s\S]*?\{opacity,offset:\.32\}[\s\S]*?scale\(\.94\)[\s\S]*?id:'tip-exit',duration:120/);
+  assert.match(hints,/leaving\?\.animation === animation\) finishExit\(\)/);
+  assert.match(hints,/finishExit\(\);\s*active = \{button,tip\}/);
+});
+
+test('撤销和旧配置不能在自然倾听关闭时单独留下表情授权',async()=>{
+  const {configFromSaved}=await import('../plugin.mjs');
+  assert.equal(configFromSaved({social:{callGestures:true}}).social.callGestures,false);
+  const f={socialSettings:'1',companionMode:'normal',social_callGestures:'on'};
+  assert.equal(companionFields(f,{}).social.callGestures,false);
+  const quiet=companionFields({...f,social_naturalListening:'on',companionMode:'quiet'},{}).social;
+  assert.ok(quiet.naturalListening && quiet.callGestures);
+});
+
+test('模型、频道和身份变更提示重连，分段、延时、音量等在线调整',()=>{
+  for(const name of ['token','persona','imageMode','imageModel','voiceMode','sttModel','ttsModel','callChannel','channels','owner','replyIntent'])
+    assert.ok(requiresReconnect({name}),name);
+  for(const name of ['bubbleScope','bubbleRule','bubbleMinMs','dmQuietMs','dmDebounce','channelWaitMs','callNoiseFilter','callPauseMs','stickers'])
+    assert.equal(requiresReconnect({name}),false,name);
+});
+
+test('反馈入口使用侧面击掌和单中线，保留社交爱心，减少动效时不播放',()=>{
+  const {html}=render();
+  const feedback=html.match(/<button [^>]*id="support-open"[\s\S]*?<\/button>/)[0];
+  assert.match(feedback,/aria-haspopup="dialog"/);
+  assert.match(feedback,/aria-hidden="true"/);
+  assert.equal(feedback.match(/class="high-five-palm"/g).length,2);
+  assert.match(feedback,/stroke-width="1\.33"/);
+  assert.equal(feedback.match(/class="high-five-edge"/g).length,2);
+  assert.match(feedback,/scale\(-1 1\)/);
+  assert.match(html,/translateX\(-1\.6px\) rotate\(-2\.8deg\)/);
+  assert.ok(html.includes('--contact:path("M12 17.9 L12 6.15")'));
+  assert.ok(feedback.includes('M2.6 17.75 5.53 17.07 6.7 22.36 3.74 23.02Z'));
+  assert.match(feedback,/class="high-five-rays" opacity="0"/);
+  assert.match(html,/<a href="#social"><svg[^>]*><path class="glyph heart"/);
+  const motion=html.split('@media (prefers-reduced-motion:no-preference) {').find(block=>block.includes('@keyframes dc-high-five')).split('\n}')[0];
+  for (const part of ['hand','hand path','rays']) {
+    assert.ok(motion.includes('#support-open:is(:hover,:focus-visible) .high-five-'+part+' { animation:dc-high-five'));
+  }
+  assert.match(motion,/\.high-five-right \.high-five-edge \{[^}]*dc-high-five-seam \.6s/);
+  assert.match(motion,/@keyframes dc-high-five-seam[^@]+44%,49% \{ opacity:0 \}/);
+  assert.match(motion,/44%,49% \{ d:var\(--contact\)/);
+  assert.match(motion,/49% \{ transform:scale\(1\); opacity:1 \}/);
+  assert.doesNotMatch(motion,/infinite/);
 });

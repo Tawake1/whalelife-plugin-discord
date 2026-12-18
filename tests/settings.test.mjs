@@ -621,27 +621,18 @@ test('模型、频道和身份变更提示重连，分段、延时、音量等�
     assert.equal(requiresReconnect({name}),false,name);
 });
 
-test('反馈入口使用侧面击掌和单中线，保留社交爱心，减少动效时不播放',()=>{
+test('反馈入口使用单手挥手，保留社交爱心，减少动效时不播放',()=>{
   const {html}=render();
   const feedback=html.match(/<button [^>]*id="support-open"[\s\S]*?<\/button>/)[0];
   assert.match(feedback,/aria-haspopup="dialog"/);
   assert.match(feedback,/aria-hidden="true"/);
-  assert.equal(feedback.match(/class="high-five-palm"/g).length,2);
-  assert.match(feedback,/stroke-width="1\.33"/);
-  assert.equal(feedback.match(/class="high-five-edge"/g).length,2);
-  assert.match(feedback,/scale\(-1 1\)/);
-  assert.match(html,/translateX\(-1\.6px\) rotate\(-2\.8deg\)/);
-  assert.ok(html.includes('--contact:path("M12 17.9 L12 6.15")'));
-  assert.ok(feedback.includes('M2.6 17.75 5.53 17.07 6.7 22.36 3.74 23.02Z'));
-  assert.match(feedback,/class="high-five-rays" opacity="0"/);
+  assert.equal(feedback.match(/<path /g).length,1);
+  assert.match(feedback,/class="wave-palm"/);
+  assert.match(html,/#support-open \.wave-palm \{[^}]*transform-origin:12px 19\.5px; transform:rotate\(-17deg\)/);
   assert.match(html,/<a href="#social"><svg[^>]*><path class="glyph heart"/);
-  const motion=html.split('@media (prefers-reduced-motion:no-preference) {').find(block=>block.includes('@keyframes dc-high-five')).split('\n}')[0];
-  for (const part of ['hand','hand path','rays']) {
-    assert.ok(motion.includes('#support-open:is(:hover,:focus-visible) .high-five-'+part+' { animation:dc-high-five'));
-  }
-  assert.match(motion,/\.high-five-right \.high-five-edge \{[^}]*dc-high-five-seam \.6s/);
-  assert.match(motion,/@keyframes dc-high-five-seam[^@]+44%,49% \{ opacity:0 \}/);
-  assert.match(motion,/44%,49% \{ d:var\(--contact\)/);
-  assert.match(motion,/49% \{ transform:scale\(1\); opacity:1 \}/);
+  const motion=html.split('@media (prefers-reduced-motion:no-preference) {').find(block=>block.includes('@keyframes dc-wave')).split('\n}')[0];
+  assert.ok(motion.includes('#support-open:is(:hover,:focus-visible) .wave-palm { animation:dc-wave 840ms'));
+  assert.equal(motion.match(/transform:rotate\(\d+deg\)/g).length,2);
+  assert.match(motion,/0%,100% \{ transform:rotate\(-17deg\)/);
   assert.doesNotMatch(motion,/infinite/);
 });

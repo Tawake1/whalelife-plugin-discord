@@ -2239,10 +2239,7 @@ button.info-button:is(:hover:enabled,[aria-expanded=true]) { color:var(--accent)
 #support-open { display:flex; align-items:center; gap:.8rem; margin: auto 0 .48rem; min-height:2.85rem; background:none; border:0; color:var(--muted); font-weight:500; padding:.62rem .75rem; width:100% }
 #support-open:hover,#support-open:focus-visible { color:#fff; background:#2a2c37 }
 #support-open .nav-icon { color:#f699be; width:1.35rem; height:1.35rem; margin-inline:-.05rem }
-#support-open .high-five-hand { transform-origin:12px 17.9px; transform-box:view-box; transform:translateX(-1.6px) rotate(-2.8deg) }
-#support-open .high-five-palm { --contact:path("M12 6.15 C12 4.12 9.44 3.95 9 5.97 Q8.44 8.6 8.24 10.84 M5.53 17.07 C6.08 15.16 7.87 14.42 7 12.23 C6.44 10.83 7.9 10.14 8.73 11.23 C10.32 13.31 8.67 14.17 9.31 16.66 Q9.88 18.35 9.08 19.04 M2.6 17.75 5.53 17.07 6.7 22.36 3.74 23.02Z M6.58 21.8 C10.35 21.8 12 20.28 12 17.9") }
-#support-open .high-five-edge { --contact:path("M12 17.9 L12 6.15") }
-#support-open .high-five-rays { stroke:#ffe0ec; transform-origin:12px 4px; transform-box:view-box }
+#support-open .wave-palm { transform-box:view-box; transform-origin:12px 19.5px; transform:rotate(-17deg) }
 #support-open+.live { margin-top:0 }
 #support-dialog { padding:1.35rem; width:min(35rem,94vw); max-height:90dvh; overflow:auto }
 #support-dialog h2 { margin:0; font-size:1.3rem }
@@ -2271,35 +2268,14 @@ html[lang=en] .subnav a { white-space:normal; line-height:1.35 }
 html[lang=en] .interactions>summary { flex-wrap:wrap }
 html[lang=en] .shortcuts a { min-width:0 }
 @media (prefers-reduced-motion:no-preference) {
-  @supports (d:path("M0 0L1 1")) {
-    #support-open:is(:hover,:focus-visible) .high-five-hand { animation:dc-high-five .6s ease-in-out }
-    #support-open:is(:hover,:focus-visible) .high-five-hand path { animation:dc-high-five-shape .6s ease-in-out }
-    #support-open:is(:hover,:focus-visible) .high-five-right .high-five-edge {
-      animation:dc-high-five-shape .6s ease-in-out, dc-high-five-seam .6s linear;
-    }
-    #support-open:is(:hover,:focus-visible) .high-five-rays { animation:dc-high-five-rays .6s ease-out }
-    @keyframes dc-high-five {
-      0%,100% { transform:translateX(-1.6px) rotate(-2.8deg); stroke:#f699be }
-      26% { transform:translate(-2.05px,.45px) rotate(-8deg); stroke:#f699be; animation-timing-function:ease-in }
-      44%,49% { transform:translate(0,0) rotate(0deg); stroke:#ffc4dd; animation-timing-function:ease-out }
-      71% { transform:translate(-1.85px,.15px) rotate(-5deg); stroke:#f699be }
-      87% { transform:translateX(-1.5px) rotate(-2.1deg); stroke:#f699be }
-    }
-    /* The endpoints use the idle d attributes. Match the hand timing at impact. */
-    @keyframes dc-high-five-shape {
-      0% { animation-timing-function:cubic-bezier(.59,0,.8,0) }
-      44%,49% { d:var(--contact); animation-timing-function:cubic-bezier(.16,1,.38,1) }
-    }
-    @keyframes dc-high-five-seam {
-      0%,42%,52%,100% { opacity:1 }
-      44%,49% { opacity:0 }
-    }
-    @keyframes dc-high-five-rays {
-      0%,43% { transform:scale(.45); opacity:0 }
-      49% { transform:scale(1); opacity:1 }
-      56% { transform:scale(1.08); opacity:.96 }
-      72%,100% { transform:scale(1.35); opacity:0 }
-    }
+  #support-open:is(:hover,:focus-visible) .wave-palm { animation:dc-wave 840ms cubic-bezier(.42,0,.36,1) }
+  @keyframes dc-wave {
+    0%,100% { transform:rotate(-17deg); color:#f699be }
+    13% { transform:rotate(-28deg) }
+    32% { transform:rotate(9deg); color:#ffc4dd }
+    51% { transform:rotate(-26deg) }
+    69% { transform:rotate(4deg); color:#ffb5d3 }
+    88% { transform:rotate(-19.5deg) }
   }
   .language button { transition:background .2s,color .2s }
 }

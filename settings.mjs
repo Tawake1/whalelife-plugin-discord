@@ -38,16 +38,12 @@ const sections = [
     '<rect x="3" y="4" width="18" height="16" rx="3"/><path d="m4 17 5-5 4 4 3-3 4 4"/>'],
   ['binding', '私信会话绑定', '<path class="glyph chain" d="m10 14 4-4m-5 6-1 1a3.5 3.5 0 0 1-5-5l4-4a3.5 3.5 0 0 1 5 0m0 8a3.5 3.5 0 0 0 5 0l4-4a3.5 3.5 0 0 0-5-5l-1 1"/>'],
 ];
-function icon(path, width = 1.7) {
-  return '<svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="' + width + '" stroke-linecap="round" stroke-linejoin="round">' + path + '</svg>';
+function icon(path) {
+  return '<svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">' + path + '</svg>';
 }
-function highFiveIcon() {
-  // The mirrored inner edges meet at x=12. Only one stays visible at contact.
-  const hand = '<g class="high-five-hand" transform="translate(-1.6 0) rotate(-2.8 12 17.9)">' +
-    '<path class="high-five-palm" d="M10.579 5.602 C10.367 3.583 7.803 3.681 7.577 5.736 Q7.295 8.411 7.33 10.659 M5.53 17.07 C5.634 15.181 7.336 14.258 6.242 12.171 C5.539 10.837 6.919 9.999 7.858 10.996 C9.657 12.898 8.106 13.926 9.003 16.335 Q9.746 17.957 9.023 18.726 M2.6 17.75 5.53 17.07 6.7 22.36 3.74 23.02Z M6.58 21.8 C10.574 21.339 12.056 19.654 11.808 17.287"/>' +
-    '<path class="high-five-edge" d="M11.808 17.287 L10.579 5.602"/></g>';
-  return icon(hand + '<g class="high-five-right" transform="translate(24 0) scale(-1 1)">' + hand + '</g>' +
-    '<path class="high-five-rays" opacity="0" d="M12 1.86V-.82M8.72 2.51 6.97 .81M15.28 2.51 17.03 .81"/>', 1.33);
+function waveIcon() {
+  return icon('<g transform="translate(2.4 0)"><g class="wave-palm">' +
+    '<path d="M6.7 12.2 4.98 5.6a1.69 1.69 0 0 1 3.28-.82L9.86 11l-1-7.78a1.74 1.74 0 0 1 3.46-.43l1.02 7.99.4-6.05a1.69 1.69 0 0 1 3.38.22l-.3 8.81 2.25-2.67c1.6-1.88 4.06.06 2.8 2.06l-3.81 6.03c-1.64 2.52-3.75 3.44-6.57 3.12-3.22-.36-5.28-2.11-6.41-5.39L2.7 9.97a1.62 1.62 0 0 1 3.06-1.04Z"/></g></g>');
 }
 function heading(id) {
   const [, label, path] = sections.find(section => section[0] === id);
@@ -372,7 +368,7 @@ export function setupPage(ctx, api) {
       <p class="nav-title">基础设置</p>${nav('connection','channel-hub','access')}
       <p class="nav-title">互动与感知</p>${nav('social','voice','vision')}
       <p class="nav-title">运行状态</p>${nav('diagnostics')}
-      <button type="button" id="support-open" aria-haspopup="dialog">${highFiveIcon()}${en?'Help & feedback':'支持与反馈'}</button>
+      <button type="button" id="support-open" aria-haspopup="dialog">${waveIcon()}${en?'Help & feedback':'支持与反馈'}</button>
       <a class="live" href="#diagnostics" title="查看实时连接状态"><span class="live-dot" data-online="${Boolean(online)}"></span><span>Bot <b id="live-status">${online?'已连接':c.enabled?'未连接':'已关闭'}</b></span>${icon('<path d="m9 6 6 6-6 6"/>')}</a></nav>
     <div class="panels"><form id="discord-settings-form" method="post" action="${base}/save">${stamp}${hidden('section','')}
     <section id="connection"><div class="welcome" data-mood="${mood.id}"><div>

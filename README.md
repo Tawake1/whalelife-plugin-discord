@@ -1,12 +1,12 @@
-# WhaleLife Discord 插件 1.0.0
+# WhaleLife Discord 插件 1.0.1
 
 **Language / 语言** · 右上角选择「简体中文」或 **English**。首次安装及旧配置默认中文。切换会单独保存到插件配置，所有使用该实例的人共用，已填的草稿请先保存或重置。切换无需重连，影响插件设置和 Discord 系统提示。人格、聊天语言、用户内容和宿主外层导航保持原样。
 
 **English quick start** · Select **English** at the top right. Save or reset pending edits first. Enter the bot token under **Bot connection**, select a persona and add a user under **Direct messages** or a channel under **Channel Access**. Enable the connection and save. Your language preference also applies to plugin notices in Discord. Discord displays slash command names in its own client language. English clients can use `/voice join` and `/voice leave` in place of `/鲸鲸 加入` and `/鲸鲸 离开`. For the configured DM user, `Whale call`, `Whale group call` and `Whale hang up` work alongside the original Chinese commands. Speech detection rules and model language are unchanged.
 
-**支持与反馈 / Help & feedback** · 点侧栏底部的粉色击掌图标访问作者 GitHub、复制邮箱或 QQ 号，也可在新标签页用 Gmail 写信。「报告问题」和「功能建议」会打开同一公开仓库的不同 GitHub Issue 草稿，分别预填复现步骤或使用场景。诊断预览只列版本、系统及架构、连接状态和允许显示的错误码。请核对后手动复制，注意保护隐私。
+**支持与反馈 / Help & feedback** · 点侧栏底部的粉色挥手图标访问作者 GitHub、复制邮箱或 QQ 号，也可在新标签页用 Gmail 写信。「报告问题」和「功能建议」会打开同一公开仓库的不同 GitHub Issue 草稿，分别预填复现步骤或使用场景。诊断预览只列版本、系统及架构、连接状态和允许显示的错误码。请核对后手动复制，注意保护隐私。
 
-Use the pink high-five icon in the sidebar to copy the author’s email or QQ number, compose in Gmail or open a bug or feature draft in the same public GitHub repository. Nothing is submitted automatically. Review diagnostics before copying. Never post tokens, private IDs, messages or logs in a public issue.
+Use the pink waving hand icon in the sidebar to copy the author’s email or QQ number, compose in Gmail or open a bug or feature draft in the same public GitHub repository. Nothing is submitted automatically. Review diagnostics before copying. Never post tokens, private IDs, messages or logs in a public issue.
 
 登录失败后，插件依次等待 5、15、45 秒，最多自动重试 3 次。「连接与排查」页的「Bot 连接状态」显示重试进度和最近一次连接错误码，页面会自动跟踪实际连接状态。点「重新连接」会立即使用已保存的配置，并重新计算重试次数。关闭连接或停用插件会取消待执行的重试。
 
@@ -44,7 +44,7 @@ Use the pink high-five icon in the sidebar to copy the author’s email or QQ nu
 
 ## 安装
 
-[下载 v1.0.0 手动安装包](https://github.com/Tawake1/whalelife-plugin-discord/releases/download/v1.0.0/discord-1.0.0-install.zip) · [查看发行说明](https://github.com/Tawake1/whalelife-plugin-discord/releases/tag/v1.0.0)
+[下载 v1.0.1 手动安装包](https://github.com/Tawake1/whalelife-plugin-discord/releases/download/v1.0.1/discord-1.0.1-install.zip) · [查看发行说明](https://github.com/Tawake1/whalelife-plugin-discord/releases/tag/v1.0.1)
 
 安装包已带运行依赖和 Windows x64、Linux x64（glibc）语音组件。首次安装时关闭 WhaleLife，把压缩包内的 `discord` 文件夹解压到 `plugins/`，再从下方第 3 步继续。已有用户请先[备份并升级](#从旧版升级)。
 
@@ -57,7 +57,7 @@ Use the pink high-five icon in the sidebar to copy the author’s email or QQ nu
    npm ci --omit=dev --ignore-scripts
    ```
 
-   也可以从仓库页面选择 **Code → Download ZIP**，解压后将含有 `plugin.yaml` 的文件夹命名为 `discord`，放入 WhaleLife 的 `plugins` 目录，再到该文件夹执行上述 npm 命令。已有独立安装包 `discord-1.0.0-install.zip` 的用户可直接解压安装，包中已带依赖。
+   也可以从仓库页面选择 **Code → Download ZIP**，解压后将含有 `plugin.yaml` 的文件夹命名为 `discord`，放入 WhaleLife 的 `plugins` 目录，再到该文件夹执行上述 npm 命令。已有独立安装包 `discord-1.0.1-install.zip` 的用户可直接解压安装，包中已带依赖。
 3. 启动 WhaleLife，打开「插件管理 → Discord → 设置」。如果插件已被手动停用，先启用插件。
 4. 在 [Discord Developer Portal](https://discord.com/developers/applications) 创建 Application，在 Bot 页取得 Bot Token。在 Installation 页为 Guild Install 选择 `bot` scope，使用安装链接将 Bot 加入测试服务器。可以把安装链接发给服主或有「管理服务器」权限的成员，请对方选择服务器并授权。
 5. 给 Bot 授予 **View Channel、Send Messages、Read Message History**。开启表情回应时还需 **Add Reactions（添加反应）**。使用讨论串时另授予 **Send Messages in Threads**，并让 Bot 能看见和进入目标讨论串。首版使用普通 Guilds、Guild Messages、Direct Messages Gateway intents；私信和显式 @ 使用默认 intents。若希望频道成员关闭回复提醒后也能发文字或图片，先在 Developer Portal → Bot → Privileged Gateway Intents 开启 Message Content Intent，再在插件设置勾选「接收消息内容（含未 @ 的回复）」并保存。经验证的应用可能需要 Discord 批准该意图。
@@ -305,4 +305,4 @@ npm test
 
 可用 `WHALELIFE_TEST_HOST` 指定其他测试宿主目录。测试包含临时 WhaleLife 实例、模拟模型和本机 Discord Gateway/REST 服务。网络测试仅连接回环地址，使用合成凭据。
 
-v1.0.0 在 WhaleLife v0.1.15、v0.1.22 和 v0.1.26 上通过兼容性回归。测试环境使用 Linux x64、Node.js v24.22.3。已覆盖实际宿主加载、配置保存、会话绑定、并发与重启去重、两位发言人、讨论串隔离、长回复部分失败、频道命令权限、暂停状态持久化、图片输入、图片失败处理、识图结果重启去重及真实 SDK 的断线恢复。真实 Discord 账号、服务器权限和投递需在安装后的测试服务器验证。
+v1.0.1 在 WhaleLife v0.1.15、v0.1.22 和 v0.1.26 上通过兼容性回归。测试环境使用 Linux x64、Node.js v24.22.3。已覆盖实际宿主加载、配置保存、会话绑定、并发与重启去重、两位发言人、讨论串隔离、长回复部分失败、频道命令权限、暂停状态持久化、图片输入、图片失败处理、识图结果重启去重及真实 SDK 的断线恢复。真实 Discord 账号、服务器权限和投递需在安装后的测试服务器验证。

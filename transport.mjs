@@ -192,10 +192,23 @@ export function reactionReply(text, catalog) {
 }
 
 const stickerReply = text => /^\[\[贴纸:([^\]\n]{1,40})\]\]$/u.exec(text.trim());
-const rejected = error => [400,401,403,404,413,415,429].includes(error?.status);
+export const rejected = error => [400,401,403,404,413,415,429].includes(error?.status);
 function recordStatus(trace, error) {
   if (Number.isInteger(error?.status) && error.status >= 400 && error.status <= 599) trace.http = error.status;
   if (Number.isSafeInteger(error?.code)) trace.code = error.code;
+}
+
+// Only provider-confirmed facts. Never forward message bodies, identifiers or raw errors.
+export function deliverySummary(trace) {
+  const result=trace.state==='sent'?'已获 Discord 确认':trace.state==='failed'?'失败':'结果未知';
+  const format={text:'文字',audio:'语音消息',sticker:'贴纸',fallback:'语音改发文字',reaction:'点表情'}[trace.format];
+  const parts=[];
+  if (trace.reaction && trace.format!=='reaction')
+    parts.push('点表情'+({sent:'已确认',denied:'被拒绝',unconfirmed:'结果未知'}[trace.reaction]));
+  if (trace.stickerFallback) parts.push('贴纸未发送，改发文字');
+  parts.push(format+result);
+  if (trace.total>1) parts.push('已确认 '+trace.confirmed+'/'+trace.total+' 段');
+  return parts.join('，');
 }
 
 export async function deliver(rest, message, config, account, signal, channels, makeAudio, bubbles) {
@@ -213,6 +226,8 @@ export async function deliver(rest, message, config, account, signal, channels, 
     if (trace.state === 'preparing') recordStatus(trace, error);
     if (trace.state !== 'uncertain') trace.state = 'failed';
     throw error;
+  } finally {
+    if (!message.transient) bubbles?.outcome?.(trace);
   }
 }
 
@@ -290,7 +305,13 @@ async function sendParts(rest, message, config, account, signal, channels, makeA
   function envelope(index) {
     const nonce = createHash('sha256').update(JSON.stringify([message.deliveryId, index])).digest('hex').slice(0, 24);
     const body = {nonce, enforce_nonce:true, allowed_mentions:{parse:[], replied_user:false}};
-    if (!index && snowflake(message.replyTo)) body.message_reference = {message_id:message.replyTo, fail_if_not_exists:false};
+    // Proactive references are bound to the live decision, separate from inbound
+    // replyTo (which also controls reaction parsing and durable bubble receipts).
+    if (!index && bubbles?.reference) {
+      const target=bubbles.reference();
+      if (!snowflake(target)) throw Error('自主回复目标已失效');
+      body.message_reference={message_id:target,fail_if_not_exists:true};
+    } else if (!index && snowflake(message.replyTo)) body.message_reference = {message_id:message.replyTo, fail_if_not_exists:false};
     return body;
   }
   async function post(options) {
@@ -328,6 +349,7 @@ async function sendParts(rest, message, config, account, signal, channels, makeA
       trace.format='text';
     }
   }
+  if (sticker) trace.stickerFallback=true;
   if (!receipt && kind === 'dm' && makeAudio) {
     trace.format = 'audio';
     const file = await makeAudio();

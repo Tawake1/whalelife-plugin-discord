@@ -167,6 +167,10 @@ function setupNavigation() {
 function searchPrerequisite(el) {
   const fields = document.getElementById('discord-settings-form').elements;
   const needs = (target,note)=>({target,note});
+  if (el.closest('#presence-options') && !fields.social_presenceEnabled.checked)
+    return needs(fields.social_presenceEnabled,ui('需先开启状态感知'));
+  if (el.control?.name==='social_groupActivity' && !fields.social_activity.checked)
+    return needs(fields.social_activity,ui('需先开启我的在线状态和游戏'));
   if (el.closest('#listening-options') && fields.companionMode.value === 'quiet')
     return needs(fields.companionMode,ui('当前为安静陪伴，切换到正常聊天或主动陪伴后可用'));
   if (el.closest('#listening-gestures') && !fields.social_naturalListening.checked)
@@ -200,11 +204,11 @@ function setupSearch(settings,routeFor,navigate) {
     social_callHistory:ui('查聊天记录 翻历史'),social_callWait:ui('等候 等我'),social_callLeave:ui('道别 离开 挂断'),
     channels:ui('群聊 文字频道 白名单 服务器'), socialChannels:ui('自主参与'),callChannel:ui('语音房 白名单'),
     social_naturalListening:ui('附和 接话 倾听'),
-    companionMode:ui('语音陪伴模式 主动找话题 主动陪伴 等待时间 安静陪伴 正常聊天'),
+    companionMode:ui('语音陪伴模式 主动找话题 安静时主动搭话 主动陪伴 等待时间 安静陪伴 正常聊天'),
     dmQuietMs:ui('防抖 等待'), channelWaitMs:ui('防抖 等待'), owner:ui('本人 ID 用户 私聊 私信'),
     callAliases:ui('昵称 唤醒词 喊停'),callVolume:ui('声音大小 音量'),callNoiseFilter:ui('降噪 VAD'),
     ttsModel:ui('TTS 合成'), sttModel:ui('STT 转写'),voiceMode:ui('直听 转写 STT'),replyIntent:'Message Content Intent',
-    social_activity:'Presence Intent',social_textVoice:ui('闭麦 文字回复'),social_voiceSignals:ui('静音 共享屏幕'),
+    social_presenceEnabled:'Presence Intent',social_activity:'Presence Intent',social_groupActivity:'Presence Intent',social_publicGuestGames:'Presence Intent',social_textVoice:ui('闭麦 文字回复'),social_voiceSignals:ui('静音 共享屏幕'),
     social_feedback:ui('表情反馈 感知'),social_stickers:ui('发送贴纸 发贴纸'), reactions:ui('表情回应'),
     social_callInvite:ui('通话邀请 语音邀请 邀请 接听 私信 打电话'),social_callWrite:ui('打字 文字 链接 代码'),social_whisper:ui('悄悄话 私信'),socialFrom:ui('免打扰 DND'),callInterrupt:ui('判断模型 打断 喊停'),
     bubbleRule:ui('分段 换行 正则'),callGuest:ui('多人通话 好友 白名单'),token:ui('令牌 登录')
@@ -508,10 +512,27 @@ export function setupCompanionMode() {
   const help = document.getElementById('companion-help');
   const listening = document.querySelector('[name="social_naturalListening"]');
   const gestures = document.querySelector('[name="social_callGestures"]');
+  const presence = document.querySelector('[name="social_presenceEnabled"]');
+  const options = document.getElementById('presence-options');
+  presence.setAttribute('aria-controls',options.id);
+  function syncPresence() {
+    presence.setAttribute('aria-expanded',String(presence.checked));
+    foldOptions(options,presence.checked);
+  }
+  presence.addEventListener('input',syncPresence);
+  syncPresence();
+  const activity = document.querySelector('[name="social_activity"]');
+  const group = document.querySelector('[name="social_groupActivity"]');
+  function syncActivity() {
+    group.disabled=!activity.checked;
+    if (!activity.checked) group.checked=false;
+  }
+  activity.addEventListener('input',syncActivity);
+  syncActivity();
   const descriptions = {
     quiet:ui('等你叫她的名字再回应，也能接着回答短时追问。仍会识别语音，不会主动找话题。'),
     normal:ui('你说话时她可以回应。安静下来后，她会等你再开口。'),
-    active:ui('聊过一轮后，如果大家安静了一会儿，她会考虑要不要接着聊。')
+    active:ui('聊天中可以自然接话。普通回复结束后，大家都安静下来时，她还可以考虑要不要再聊一句。')
   };
   function update() {
     const active = mode.value === 'active';
@@ -857,6 +878,9 @@ function watchSettingsEdits() {
     if (sending) return;
     // Undoing only the child must never stash a grant behind a closed parent.
     const {social_naturalListening:listening,social_callGestures:gestures}=form.elements;
+    const {social_activity:activity,social_groupActivity:group}=form.elements;
+    if (edits.includes(group) && group.defaultChecked && !activity.checked && !edits.includes(activity))
+      edits=[activity,...edits];
     if (edits.includes(gestures) && gestures.defaultChecked && !listening.checked && !edits.includes(listening))
       edits=[listening,...edits];
     clearTimeout(timer);
@@ -1806,7 +1830,8 @@ h2:focus { outline:none }
 #listening-gestures { display:flex; flex-direction:column; justify-content:flex-end }
 #listening-gestures>.social-rule { flex:none }
 .social-rule { padding:.35rem 0 .12rem }
-.social-rule+.social-rule, .social-rule+.field { border-top:1px solid var(--line) }
+#presence-options { padding-inline-start:clamp(.6rem,2vw,1.3rem); border-inline-start:2px solid var(--selected); margin-block:.35rem .8rem }
+#presence-options+.social-rule, .social-rule+.social-rule, .social-rule+.field { border-top:1px solid var(--line) }
 dialog { color:var(--ink); background:var(--panel); padding:1rem; width:min(36rem,95vw); border:1px solid var(--edge); border-radius:1rem;
   box-shadow:0 16px 56px #0007; margin:10vh auto auto; max-height:80dvh }
 dialog::backdrop { background:#090a12b0 }

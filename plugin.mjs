@@ -126,8 +126,11 @@ export function configFromSaved(saved) {
   }
   // Only first-time setup opts into sticker sending and reaction events.
   config.social = { ...socialDefaults, stickers:fresh, feedback:fresh, ...saved.social };
+  if (!config.social.activity) config.social.groupActivity=false;
   if (!config.social.naturalListening) config.social.callGestures=false;
   // Old connection-local timers never grant permission to a different plugin.
+  // dev.7 required an individual confirmation. Never convert that to automatic access.
+  delete config.social.guestGames;
   delete config.social.dm;
   delete config.social.presence;
   return config;
@@ -160,7 +163,7 @@ export async function startPlugin(ctx, makeClient, downloadImage = fetch, callDr
   // Optional host reference. No new tool permissions or extra model request.
   ctx.sessions?.registerContextProvider?.(({channel, text, sessionId}) => {
     if (channel !== 'discord' || !active) return;
-    let eligible = false, list = '', stickerList = '';
+    let eligible = false, list = '', stickerList = '', outcome = '';
     for (const [input, route] of active.references) {
       if (input.text !== text || (route.sessionId && route.sessionId !== sessionId)) continue;
       if (route.reference) {
@@ -168,15 +171,19 @@ export async function startPlugin(ctx, makeClient, downloadImage = fetch, callDr
         continue;
       }
       eligible = true;
-      if (route.sessionId === sessionId && sessionId) stickerList=stickerGuide(active.social.stickers(route.guild));
+      if (route.sessionId === sessionId && sessionId) {
+        stickerList=stickerGuide(active.social.stickers(route.guild));
+        route.result ??= active.social.takeResult(input.peer,sessionId);
+        if (route.result) outcome='【Discord 上次操作结果】'+route.result+'。';
+      }
       // A matching session is required even if identical text came from two servers.
       if (route.guild && sessionId && route.sessionId === sessionId && config.customEmojis) {
         list = emojiReference(guildEmojis(active.client.guilds?.cache.get(route.guild)),text);
         break;
       }
     }
-    if (!eligible || !config.reactions) return list + stickerList;
-    return stickerList + list + 'Discord 支持给本轮来信点表情。合适时可以只回一个标准 Emoji' +
+    if (!eligible || !config.reactions) return outcome + list + stickerList;
+    return outcome + stickerList + list + 'Discord 支持给本轮来信点表情。合适时可以只回一个标准 Emoji' +
       (list ? ' 或本服务器提供的 :名称:' : '') + '，也可以把一个表情单独放在首行、从第二行开始写正文。普通回复直接写正文即可。';
   });
   let lastError = '';
@@ -185,7 +192,7 @@ export async function startPlugin(ctx, makeClient, downloadImage = fetch, callDr
     lastError = label + ' · 错误码 ' + code;
     if (code==='4014' || code==='DisallowedIntents')
       lastError+='。请在 Discord Developer Portal → Bot 核对已请求的权限'+
-        (config.social.activity ? ' Presence Intent' : '')+(config.replyIntent ? ' Message Content Intent' : '')+'，或关闭相应选项。';
+        (config.social.activity || config.social.publicGuestGames ? ' Presence Intent' : '')+(config.replyIntent ? ' Message Content Intent' : '')+'，或关闭相应选项。';
     ctx.logger.warn(label, {code});
   }
   let tail = Promise.resolve();
@@ -315,6 +322,7 @@ export async function startPlugin(ctx, makeClient, downloadImage = fetch, callDr
     }
     const gateway = (connected,label) => {
       if (signal.aborted) return;
+      if (!connected && run.online) social.disconnect();
       run.online=connected;
       status=label;
       autonomy.refresh();
@@ -334,6 +342,7 @@ export async function startPlugin(ctx, makeClient, downloadImage = fetch, callDr
     async function dispatch(packet) {
       if (signal.aborted) return;
       run.activity?.observe(packet);
+      if (calls) calls.games?.observe(packet);
       if (packet.t === 'READY') {
         const user = packet.d.user;
         if (!user?.bot || !snowflake(user.id)) throw Error('无效的 Bot 身份');
@@ -388,13 +397,14 @@ export async function startPlugin(ctx, makeClient, downloadImage = fetch, callDr
                   ctx.logger.warn('Discord 语音回复改发文字', {reason});
                 }
               };
+              const tracking=social.delivery(message);
               await deliver(client.rest, message, current, user.id, deliverySignal, client.channels, useSpeech ? makeAudio : undefined,
-                {language:config.language,invitation:autonomy.invitations.delivery(message),options:config.bubbles,store:ctx.config,history:run.deliveries,reactions:config.reactions,
+                {...tracking,language:config.language,invitation:autonomy.invitations.delivery(message),options:config.bubbles,store:ctx.config,history:run.deliveries,reactions:config.reactions,
                   stickers:social.stickers(message.peer.startsWith('guild:') ? message.peer.split(':')[1] : undefined),
-                  confirmed:message.transient ? undefined : social.confirmed,
+                  confirmed:(...args)=>{if (tracking?.current()) social.confirmed(...args);},
                   catalog:config.customEmojis && message.peer.startsWith('guild:') ?
                     guildEmojis(client.guilds?.cache.get(message.peer.split(':')[1])) : undefined});
-              if (!message.transient && !signal.aborted) {
+              if (tracking?.current()) {
                 if (message.peer==='dm:'+current.owner)
                   social.bridge?.remember('dm',privateInputs.get(message.replyTo),message.text);
               }
@@ -521,7 +531,8 @@ export async function startPlugin(ctx, makeClient, downloadImage = fetch, callDr
       };
       const route = {guild:data.guild_id};
       return {input, channel:data.channel_id, guild:data.guild_id, question:textInput?.text || '',
-        ...(((data.guild_id && config.customEmojis) || config.social.stickers) && {admitted(id) { route.sessionId = id; }}),
+        ...(((data.guild_id && config.customEmojis) || config.social.stickers ||
+          (ctx.sessions?.registerContextProvider && social.hasResult(input.peer))) && {admitted(id) { route.sessionId = id; }}),
         edit(patch) {
           if (patch.author && patch.author.id !== data.author.id) return;
           if (patch.edited_timestamp && data.edited_timestamp &&

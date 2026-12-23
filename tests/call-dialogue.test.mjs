@@ -182,3 +182,63 @@ test('主动话题使用明确的通话会话和人格，关闭工具权限，�
   controller.abort();
   await assert.rejects(late,{name:'AbortError'});
 });
+
+test('自然倾听只读打断时间与原回答对象，不泄露未播原文或消耗正式提示',t=>{
+  t.mock.timers.enable({apis:['Date'],now:1000});
+  const chat=dialogue();
+  t.after(()=>chat.clear());
+  const state={sender:friend,parts:['播完的开头','停在这句','未播结局'],completed:1,index:1};
+  const listen=()=>chat.listening(owner,'接着呢？',['鱼宝']);
+  chat.ended(state);
+  t.mock.timers.tick(3100);
+  const data=listen();
+  assert.deepEqual(data.你有未说完的话,{原先回答:'成员2',距今秒数:3});
+  assert.doesNotMatch(JSON.stringify(data),/停在这句|未播结局|\d{17,20}/);
+  assert.equal(data.近期发言.at(-1).内容,'播完的开头');
+  data.你有未说完的话.原先回答='已改写';
+  assert.equal(chat.listening(owner,'只选工具').你有未说完的话,undefined);
+  assert.equal(chat.snapshot(state,owner,'接话',[]).你有未说完的话,undefined);
+  t.mock.timers.tick(90000);
+  assert.deepEqual(listen().近期发言,[]);
+  assert.equal(listen().你有未说完的话.原先回答,'成员2');
+  const text=chat.annotate('刚才讲到哪了？',owner);
+  assert.match(text,/成员2.*停在这句.*未播结局/);
+  assert.equal(chat.annotate('下一轮'),'下一轮');
+  assert.equal(listen().你有未说完的话,undefined);
+});
+
+test('说完、恰好五分钟、换人或挂断，均不再提示未播内容',t=>{
+  t.mock.timers.enable({apis:['Date'],now:1000});
+  const chat=dialogue();
+  const state={parts:['故事'],sender:owner,index:0,completed:0};
+  const peek=()=>chat.listening(friend,'问句',[]).你有未说完的话;
+  chat.ended({...state,completed:1});
+  assert.equal(peek(),undefined);
+  chat.ended(state);
+  t.mock.timers.tick(299999);
+  assert.equal(peek().距今秒数,299);
+  t.mock.timers.tick(1);
+  assert.equal(peek(),undefined);
+  assert.equal(chat.annotate('新话题'),'新话题');
+  chat.ended(state);
+  chat.clear();
+  chat.ended(state);
+  assert.equal(peek(),undefined);
+  assert.equal(chat.annotate('换人'),'换人');
+});
+
+test('安静后只判断一次，提示跳过无人回应的邀请或问题，限制多人话题范围',async()=>{
+  const requests=[];
+  const ctx={sessions:{transientTaskData:true,runTransient:async input=>{
+    requests.push(input);
+    return 'SKIP';
+  }}};
+  assert.equal(await suggestTopic(ctx,'session','quiet',2,new AbortController().signal),undefined);
+  assert.equal(requests.length,1);
+  const [{text,permission,persona,task}]=requests;
+  assert.equal(permission,'off');
+  assert.equal(persona,'quiet');
+  assert.equal(task.data.在场人数,2);
+  assert.match(text,/单行.*240.*离开.*安静.*正忙.*SKIP/);
+  assert.match(text,/提问或邀请还没人回应.*SKIP.*共同谈过.*不透露私聊内容/);
+});

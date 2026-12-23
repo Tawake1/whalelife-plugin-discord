@@ -136,9 +136,11 @@ test('独立宿主进程：配置、网页续聊、频道/讨论串隔离、多�
         socialTasks.push(prompt);
         return {text:'{"action":"text","value":"模拟自主接话"}',toolCalls:[],usage:{}};
       }
-      if (/这是获准参与的群聊|同一个人刚发了图片/.test(prompt)) {
+      // Route the group mock by task data so wording changes don't turn into delivery timeouts.
+      const groupTask=prompt.includes('"你近期的发言"') && prompt.includes('"发言人"');
+      if (groupTask || prompt.includes('同一个人刚发了图片')) {
         socialTasks.push(prompt);
-        return {text:prompt.includes('这是获准参与的群聊') ? '{"action":"text","value":"模拟自主回复"}':'{"view":true}',toolCalls:[],usage:{}};
+        return {text:groupTask ? '{"action":"text","value":"模拟自主回复","target":1}':'{"view":true}',toolCalls:[],usage:{}};
       }
       if (input.messages[0]?.content?.startsWith?.('你是语音房的轮流发言裁判')) {
         judgments.push({model:input.model,data:JSON.parse(input.messages[1].content)});
@@ -1165,6 +1167,8 @@ test('独立宿主进程：配置、网页续聊、频道/讨论串隔离、多�
   await service().speak(friend);
   await until(()=>judgments.length===judgmentsBefore+1);
   await say(friend,'鱼宝，先听我说',false);
+  // The speech request may finish before the stop reaches the playback driver.
+  await until(async()=>(await diagnostics()).voiceDiagnostics.lastSpeech.steps.includes('已识别暂停指令'));
   assert.equal((await service().playbackStatus()).stopped,stoppedBefore+2);
   assert.equal(judgments.length,judgmentsBefore+1);
   judgeGate.resolve('YIELD');
@@ -1173,7 +1177,10 @@ test('独立宿主进程：配置、网页续聊、频道/讨论串隔离、多�
   assert.doesNotMatch(calls.at(-1),/通话播放提示/);
   await startStory();
   decision='KEEP';
-  for (const line of ['嗯嗯','哈哈','对对对']) await say(owner,line,false);
+  for (const line of ['嗯嗯','哈哈','对对对']) {
+    await say(owner,line,false);
+    await until(async()=>(await diagnostics()).voiceDiagnostics.lastSpeech.steps.includes('自主判断 · 继续播报，不接话'));
+  }
   assert.equal((await service().playbackStatus()).playing,true);
   decision='YIELD';
   await say(owner,'等等，我的外卖到了！',true);
@@ -1333,8 +1340,15 @@ test('独立宿主进程：配置、网页续聊、频道/讨论串隔离、多�
 
   await applyMedia({...roomSettings,channels:channel,callAliases:'鱼宝',imageMode:'describe',replyIntent:'on',
     socialSettings:'1',socialChannels:channel,social_pictures:'on',social_share:'on',social_quietCall:'on'});
-  assert.equal(await sendAndRead({...group,id:fresh(960),mentions:[],content:'大家来欣赏一下刚画的水彩'}),'模拟自主回复');
+  const painting=fresh(960);
+  assert.equal(await sendAndRead({...group,id:painting,mentions:[],content:'大家来欣赏一下刚画的水彩'}),'模拟自主回复');
+  const proactive=(await service().sent()).at(-1).body;
+  assert.equal(proactive.message_reference.message_id,painting);
+  assert.equal(proactive.message_reference.fail_if_not_exists,true);
+  assert.equal(proactive.allowed_mentions.replied_user,false);
   assert.match(socialTasks.at(-1),/刚画的水彩/);
+  assert.match(socialTasks.at(-1),/"发言人"\s*:\s*"成员1"/);
+  assert.match(socialTasks.at(-1),/你是群聊中的一员/);
   assert.doesNotMatch(socialTasks.at(-1),/网页私信暗号|私信继续|薄荷茶/);
   await sendAndRead({...dm,id:fresh(961),content:'等会聊一下星空画展'});
   assert.match(await dial(),/已接通/);
@@ -1351,12 +1365,23 @@ test('独立宿主进程：配置、网页续聊、频道/讨论串隔离、多�
   assert.match(calls.at(-1),/一对一通话.*刚发的这幅画/);
 
   // Run the selected persona through the host's real isolated transient task path.
-  await applyMedia({...roomSettings,callAliases:'鱼宝',socialSettings:'1',social_naturalListening:'on',social_callGestures:'on'});
+  await applyMedia({...roomSettings,callGuest:friend,callAliases:'鱼宝',socialSettings:'1',social_naturalListening:'on',social_callGestures:'on',social_activity:'on',social_voiceSignals:'on',companionMode:'active',callTopicSeconds:'15'});
   assert.match(await dial(),/已接通/);
+  await service().signals({mute:false,deaf:false,streaming:true});
+  await service().emit({t:'PRESENCE_UPDATE',d:{user:{id:owner},guild_id:server,status:'online',
+    activities:[{type:0,name:'月球漫步',details:'秘密关卡'}]}});
+  assert.equal(listeningTasks.length,0);
   listeningAnswer={action:'silent'};
   await say(owner,'今天散步走了好久',false);
   await until(async()=>(await diagnostics()).voiceDiagnostics.lastSpeech.steps.includes('自然倾听 · 安静听着'));
+  assert.match(listeningTasks.at(-1),/一对一.*你的称呼.*鱼宝/);
   assert.doesNotMatch(listeningTasks.at(-1),/星空画展|网页私信暗号|刚发的这幅画/);
+  const supportsStatus=typeof app.sessions.contextProviders?.collect==='function';
+  if (supportsStatus) {
+    assert.match(listeningTasks.at(-1),/"游戏名":"月球漫步"/);
+    assert.match(listeningTasks.at(-1),/"成员":"成员1","闭麦":false,"耳聋":false,"正在共享屏幕":true/);
+  } else assert.doesNotMatch(listeningTasks.at(-1),/本轮状态|月球漫步/);
+  assert.doesNotMatch(listeningTasks.at(-1),/秘密关卡/);
   const beforeAside=calls.length;
   listeningAnswer={action:'ack',value:'哇，好远呀'};
   spokenLine='走了整整十公里';
@@ -1389,10 +1414,117 @@ test('独立宿主进程：配置、网页续聊、频道/讨论串隔离、多�
   assert.equal(gesture.path,'/channels/'+room+'/messages');
   assert.equal(gesture.body.content,'🐾');
   assert.deepEqual(gesture.body.allowed_mentions.parse,[]);
+  // A deliberate stop should survive both silent listening and a short acknowledgement.
+  await service().holdAudio();
+  chatReply='被打断的火星结局。';
+  await say(owner,'鱼宝，讲个故事',true);
+  await say(owner,'鱼宝，停一下',false);
+  await until(async()=>!(await service().playbackStatus()).playing);
+  chatReply='听你说。';
+  const storyStart=listeningTasks.length;
+  listeningAnswer={action:'silent'};
+  await say(owner,'左边有人，快退',false);
+  // The speech endpoint can finish before the isolated listening task. Wait for this
+  // decision before changing the mock answer or starting the next recording.
+  await until(async()=>(await diagnostics()).voiceDiagnostics.lastSpeech.steps.includes('自然倾听 · 安静听着'));
+  assert.equal(listeningTasks.length,storyStart+1);
+  listeningAnswer={action:'ack',value:'好'};
+  spokenLine='等会再说';
+  const ackBefore=(await service().played()).length;
+  await service().speak(owner);
+  await until(async()=>(await service().played()).length===ackBefore+1);
+  await until(async()=>(await diagnostics()).voiceDiagnostics.lastSpeech.steps.includes('自然倾听 · 已轻声回应'));
+  assert.equal(listeningTasks.length,storyStart+2);
+  listeningAnswer={action:'reply'};
+  await say(owner,'刚才讲到哪了？',true);
+  assert.equal(listeningTasks.length,storyStart+3);
+  for (const task of listeningTasks.slice(storyStart)) {
+    assert.match(task,/"你有未说完的话":\{"原先回答":"成员1"/);
+    assert.doesNotMatch(task,/火星结局/);
+  }
+  assert.match(calls.at(-1),/通话播放提示.*火星结局/s);
+  listeningAnswer={action:'silent'};
+  await say(owner,'新话题',false);
+  await until(async()=>(await diagnostics()).voiceDiagnostics.lastSpeech.steps.includes('自然倾听 · 安静听着'));
+  assert.equal(listeningTasks.length,storyStart+4);
+  assert.match(listeningTasks.at(-1),/"刚听到":"新话题"/);
+  assert.doesNotMatch(listeningTasks.at(-1),/你有未说完的话|火星结局/);
+  // Switching to a group must start a fresh, numbered listening window.
+  await service().visitor(friend);
+  listeningAnswer={action:'invalid'};
+  await say(friend,'等我先过去',false);
+  await until(async()=>(await diagnostics()).voiceDiagnostics.lastSpeech.steps.includes('自然倾听 · 判断不可用，继续听'));
+  listeningAnswer={action:'silent'};
+  const beforeGroup=listeningTasks.length;
+  await say(friend,'左边两个，先别过去！',false);
+  await until(()=>listeningTasks.length===beforeGroup+1);
+  assert.match(listeningTasks.at(-1),/"通话类型":"多人"/);
+  assert.doesNotMatch(listeningTasks.at(-1),/小猫自己回家了|十公里|月球漫步|本人的公开状态|秘密关卡|港口月亮/);
+  if (supportsStatus) assert.match(listeningTasks.at(-1),/"成员":"成员1","闭麦":false/);
+  listeningAnswer={action:'reply'};
+  await say(owner,'大家觉得刚才这局怎么样？',true);
+  assert.match(listeningTasks.at(-1),/"开口者":"成员1".*"发言人":"成员2".*左边两个/s);
+  assert.match(calls.at(-1),/等我先过去.*左边两个.*大家觉得刚才这局/s);
+  // A participant can take the lead without waiting. Neither action re-arms the quiet timer.
+  const formalCount=calls.length;
+  const leadCount=(await service().played()).length;
+  const leadChecks=listeningTasks.length;
+  for (const [index,action,value] of [[1,'guide','你们俩的思路好像能配合起来！'],[2,'start','说起来，周末大家想去哪玩？']]) {
+    listeningAnswer={action,value};
+    spokenLine=index===1?'我也觉得刚才那招挺好的':'这把就先到这儿吧';
+    await service().speak(friend);
+    await until(async()=>(await service().played()).length===leadCount+index);
+    assert.equal(synthesisRequests.at(-1).body.input,value);
+    assert.equal(listeningTasks.length,leadChecks+index);
+    assert.equal(calls.length,formalCount);
+  }
+  await delay(15500);
+  assert.equal((await service().played()).length,leadCount+2);
+  assert.equal(calls.length,formalCount);
+  assert.equal(listeningTasks.length,leadChecks+2);
+  await say(owner,'鱼宝，去公园怎么样？',true);
+  assert.match(calls.at(-1),/周末大家想去哪玩/);
+  await service().visitor(friend,null);
   assert.match(await sendAndRead({...dm,id:fresh(968),content:'鲸鲸挂断'}),/已挂断/);
 
+  if (supportsStatus) {
+    await applyMedia({...roomSettings,callGuest:friend,callAliases:'鱼宝',socialSettings:'2',social_naturalListening:'on',
+      social_presenceEnabled:'on',social_activity:'on',social_groupActivity:'on',social_publicGuestGames:'on',companionMode:'normal'});
+    assert.match(await dial(),/已接通/);
+    const status=(id,name)=>service().emit({t:'PRESENCE_UPDATE',d:{user:{id},guild_id:server,status:'online',
+      activities:[{type:0,name,details:'秘密任务'}]}});
+    await status(owner,'雨夜探险');
+    await status(friend,'进房前就已在玩');
+    listeningAnswer={action:'silent'};
+    await say(owner,'我先一个人逛逛',false);
+    await until(()=>listeningTasks.at(-1)?.includes('我先一个人逛逛'));
+    assert.doesNotMatch(listeningTasks.at(-1),/进房前就已在玩|好友公开的游戏/);
+    await service().visitor(friend);
+    listeningAnswer={action:'silent'};
+    await say(friend,'这次换个方向走',false);
+    await until(()=>listeningTasks.at(-1)?.includes('这次换个方向走'));
+    assert.match(listeningTasks.at(-1),/"成员":"成员1","状态":"在线","游戏名":"雨夜探险"/);
+    assert.match(listeningTasks.at(-1),/"成员":"成员2","游戏名":"进房前就已在玩"/);
+    assert.doesNotMatch(listeningTasks.at(-1),/秘密任务|港口月亮/);
+    await status(friend,'航海小队');
+    listeningAnswer={action:'reply'};
+    await say(friend,'大家最近都在玩什么？',true);
+    assert.match(listeningTasks.at(-1),/"成员":"成员2","游戏名":"航海小队"/);
+    assert.doesNotMatch(listeningTasks.at(-1),/秘密任务|港口月亮/);
+    assert.match(calls.at(-1),/雨夜探险.*当前发言人.*航海小队/s);
+    assert.doesNotMatch(calls.at(-1),/秘密任务/);
+    await until(async()=>(await diagnostics()).voiceDiagnostics.lastSpeech.steps.includes('播放完成'));
+    await service().emit({t:'PRESENCE_UPDATE',d:{user:{id:friend},guild_id:server,status:'online',activities:[]}});
+    listeningAnswer={action:'silent'};
+    await say(owner,'先往前走',false);
+    await until(()=>listeningTasks.at(-1)?.includes('先往前走'));
+    assert.doesNotMatch(listeningTasks.at(-1),/进房前就已在玩|好友公开的游戏|航海小队/);
+    await service().visitor(friend,null);
+    assert.match(await sendAndRead({...dm,id:fresh(3020),content:'鲸鲸挂断'}),/已挂断/);
+  }
+
   await applyMedia({...roomSettings,channels:room,callGuest:friend,callAliases:'鱼宝',replyIntent:'on',
-    socialSettings:'1',social_textVoice:'on',social_memberChanges:'on',social_activity:'on',social_voiceSignals:'on'});
+    socialSettings:'2',social_presenceEnabled:'on',social_textVoice:'on',social_memberChanges:'on',social_activity:'on',social_voiceSignals:'on'});
   assert.match(await dial(),/已接通/);
   await service().signals({mute:true,deaf:false,streaming:true});
   await service().emit({t:'PRESENCE_UPDATE',d:{user:{id:owner},guild_id:server,status:'online',
@@ -1426,7 +1558,7 @@ test('独立宿主进程：配置、网页续聊、频道/讨论串隔离、多�
   await service().visitor(friend,null);
   await service().nickname('港口月亮');
   assert.match(await dial(),/已接通/);
-  await service().signals({mute:true,streaming:true});
+  await service().signals({mute:true,deaf:false,streaming:true});
   pick=['discord_call_members',{}];
   await say(owner,'鱼宝，现在谁在房间？',true);
   const toolsPage=await (await request(settings)).text();
@@ -1453,6 +1585,8 @@ test('独立宿主进程：配置、网页续聊、频道/讨论串隔离、多�
   await say(owner,'看看闲聊里约好了哪天',true);
   assert.match(calls.at(-1),/约好周六去滑冰/);
   assert.doesNotMatch(toolDecisions.at(-1).prompt,/约好周六去滑冰|闭麦时打字/);
+  assert.match(toolDecisions.at(-1).prompt,/"成员":"成员1","闭麦":true,"耳聋":false,"正在共享屏幕":true/);
+  assert.doesNotMatch(toolDecisions.at(-1).prompt,/本人的公开状态|月球漫步|港口月亮/);
   const historyVision=visionRequests.length;
   pick=['discord_recent_messages',{channel:1,picture:true}];
   await say(owner,'鱼宝，看看闲聊里那张图',true);

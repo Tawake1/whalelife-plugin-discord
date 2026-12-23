@@ -61,17 +61,17 @@ export function isFollowUp(speech, invitation, sender, startedAt) {
     /^(?:那|那么|所以)?(?:为什么|怎么|什么时候|有没有|能不能|可不可以|what\b|why\b|how\b)/iu.test(line);
 }
 
-export function createCallContext() {
+export function createCallContext(dialogue) {
   const lines = [];
   function dropFirst() {
     clearTimeout(lines.shift().timer);
   }
-  function clear() { while (lines.length) dropFirst(); }
-  function remember(turn, heard, feedback) {
+  function clear() { while (lines.length) dropFirst(); dialogue?.consume(); }
+  function remember(turn, heard) {
     const remaining = turn.at + lifetime - Date.now();
     if (remaining <= 0) return;
     while (lines.length >= 4) dropFirst();
-    const line = {speaker:turn.nickname || turn.sender, id:turn.sender, text:heard.slice(0, 400), feedback, at:turn.at};
+    const line = {speaker:turn.nickname || turn.sender, id:turn.sender, text:heard.slice(0, 400), at:turn.at};
     line.timer = setTimeout(() => {
       const index = lines.indexOf(line);
       if (index >= 0) lines.splice(index, 1);
@@ -79,10 +79,11 @@ export function createCallContext() {
     line.timer.unref();
     lines.push(line);
   }
-  function take(heard, prefix='【语音通话】') {
+  function take(heard, prefix='【语音通话】', pending=dialogue?.background() ?? []) {
     const current = prefix + heard;
-    const background = lines.filter(line => line.at + lifetime > Date.now()).map(({speaker,id,text,feedback}) =>
-      JSON.stringify({说话人:speaker,账号:id,原话:text,你当时的轻回应:feedback}));
+    const background = lines.filter(line => line.at + lifetime > Date.now()).map(({speaker,id,text}) =>
+      JSON.stringify({说话人:speaker,账号:id,原话:text}));
+    for (const line of pending) background.push(JSON.stringify(line));
     clear();
     while (background.length) {
       const message = '【刚才在场成员的发言】\n' + background.join('\n') + '\n' + current;

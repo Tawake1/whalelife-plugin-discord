@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { registerCommand, handleCommand } from '../commands.mjs';
+import { registerCommand, handleCommand, voiceCommand } from '../commands.mjs';
 
 const bot = '100000000000000001', commandId = '100000000000000002';
 const channel = '100000000000000003', member = '100000000000000004';
@@ -47,4 +47,21 @@ test('命令先私下确认，确认失败或命令不匹配不会写入；写�
   rejectAck = false;
   await handleCommand(event, deps);
   assert.equal(writes, 1); assert.match(feedback[0], /保存失败/);
+});
+
+test('清理 dev.7 分享命令，保留通话控制、翻译以及其他同名命令',async()=>{
+  const existing={...structuredClone(voiceCommand),id:commandId};
+  existing.options[0].name_localizations.fr='entrer';
+  existing.options.push({name:'游戏',type:1,description:'通话好友可私下选择是否分享自己的公开游戏名'});
+  let count=0;
+  const rest={get:async()=>[existing],patch:async(path,{body})=>{count++;Object.assign(existing,body);}};
+  const sync=()=>registerCommand(rest,bot,signal,voiceCommand);
+  assert.equal(await sync(),commandId);
+  await sync();
+  assert.equal(count,1);
+  assert.equal(existing.options[0].name_localizations.fr,'entrer');
+  assert.deepEqual(existing.options.map(item=>item.name),['加入','离开']);
+  existing.options.push({name:'游戏',type:1,description:'另有用途'});
+  await assert.rejects(sync(),/其他用途/);
+  assert.equal(count,1);
 });

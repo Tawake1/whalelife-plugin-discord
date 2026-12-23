@@ -28,6 +28,9 @@ export const voiceCommand = {
   ]
 };
 
+// Recognize the retired dev.7 subcommand only for removal during registration.
+const gameOption={type:ApplicationCommandOptionType.Subcommand,name:'游戏',description:'通话好友可私下选择是否分享自己的公开游戏名'};
+
 // Discord presents localized slash names, but dispatches canonical names to the bot.
 const english = text => ({'en-US':notice(text,'en'),'en-GB':notice(text,'en')});
 for (const command of [definition,voiceCommand]) {
@@ -38,12 +41,16 @@ for (const command of [definition,voiceCommand]) {
 }
 
 export async function registerCommand(rest, account, signal, command = definition, create = true, localizationFailed) {
+  const voice=command===voiceCommand;
   const route = Routes.applicationCommands(account);
   const existing = (await rest.get(route, { signal, query:new URLSearchParams({with_localizations:'true'}) })).find(
     item => item.name === command.name && item.type === command.type);
   if (existing) {
+    // Never remove a similarly named option from an unrelated command.
+    const game=voice && existing.options?.find(o=>o.name===gameOption.name);
     const matches = existing.description === command.description &&
-      existing.options?.length === command.options.length &&
+      (!game || (game.type===gameOption.type && game.description===gameOption.description && !game.options?.length)) &&
+      existing.options?.length === command.options.length+Number(Boolean(game)) &&
       command.options.every(expected => existing.options.some(option =>
         option.type === expected.type && option.name === expected.name && !option.options?.length));
     if (!matches) {
@@ -64,7 +71,11 @@ export async function registerCommand(rest, account, signal, command = definitio
         return patch;
       }
       const body=translated(existing,command);
-      body.options=existing.options.map(item=>({...item,...translated(item,command.options.find(o=>o.name===item.name))}));
+      body.options=command.options.map(expected=>{
+        const item=existing.options.find(o=>o.name===expected.name);
+        return item ? {...item,...translated(item,expected)} : expected;
+      });
+      if (body.options.length!==existing.options.length) changed=true;
       if (changed) {
         try { await rest.patch(Routes.applicationCommand(account,existing.id),{body,signal}); }
         catch (error) {

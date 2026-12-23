@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { connectionMood, requiresReconnect, callSetupChecks } from '../settings-theme.mjs';
 import { setupPage, companionMode, companionFields } from '../settings.mjs';
-import { socialDefaults } from '../social.mjs';
+import { presenceControls, socialDefaults } from '../social.mjs';
 
 function render(firstRun=false) {
   const paths = new Map();
@@ -420,6 +420,8 @@ test('自然倾听和文字区反馈分别授权，旧配置与新安装都默�
   assert.equal(enabled.callGestures,false);
   const {html}=render();
   assert.match(html,/name="social_naturalListening" type="checkbox"/);
+  assert.match(html,/for="callTopicSeconds">安静时主动搭话/);
+  assert.match(html,/她也可以保持安静/);
   assert.match(html,/name="social_callGestures" type="checkbox"/);
   assert.match(html,/能查看文字区的人即使没进通话也可能看到/);
 });
@@ -635,4 +637,59 @@ test('反馈入口使用单手挥手，保留社交爱心，减少动效时不�
   assert.equal(motion.match(/transform:rotate\(\d+deg\)/g).length,2);
   assert.match(motion,/0%,100% \{ transform:rotate\(-17deg\)/);
   assert.doesNotMatch(motion,/infinite/);
+});
+
+test('旧配置默认不扩展多人状态，取消本人授权同时关闭多人使用，好友授权独立',async()=>{
+  const {configFromSaved}=await import('../plugin.mjs');
+  for (const saved of [{},{social:{activity:true}},{social:{groupActivity:true,activity:false}}]) {
+    const {social}=configFromSaved(saved);
+    assert.equal(social.groupActivity,false);
+    assert.equal(social.publicGuestGames,false);
+  }
+  const fields={socialSettings:'1',social_groupActivity:'on',social_publicGuestGames:'on'};
+  assert.equal(companionFields(fields,{}).social.groupActivity,false);
+  assert.equal(companionFields(fields,{}).social.publicGuestGames,true);
+  assert.equal(companionFields({...fields,social_activity:'on'},{}).social.groupActivity,true);
+  const {html}=render();
+  assert.match(html,/多人通话也使用我的状态和游戏/);
+  assert.ok(html.includes('自动留意通话好友的公开游戏') && !html.includes('/鲸鲸 游戏'));
+  assert.equal(configFromSaved({social:{guestGames:true}}).social.publicGuestGames,false);
+  assert.equal(configFromSaved({social:{publicGuestGames:true}}).social.publicGuestGames,true);
+  assert.ok(html.includes("el.control?.name==='social_groupActivity'"));
+});
+
+test('状态感知初始不申请权限，打开一次采用预选项，关闭总开关保留各组合且不扩大旧版范围',async()=>{
+  const {configFromSaved}=await import('../plugin.mjs');
+  const {makeClient}=await import('../index.ts');
+  const {GatewayIntentBits}=await import('discord.js');
+  const {html}=render();
+  assert.match(html,/name="socialSettings" value="2"/);
+  assert.match(html,/name="social_presenceEnabled" type="checkbox" >/);
+  assert.match(html,/id="presence-options" hidden/);
+  const keys=['activity','groupActivity','publicGuestGames'];
+  for (const key of keys) assert.ok(html.includes('name="social_'+key+'" type="checkbox" checked'));
+  const submit=(social,on)=>{
+    const choices=presenceControls(social);
+    const f={socialSettings:'2',social_voiceSignals:'on'};
+    if (on) f.social_presenceEnabled='on';
+    for (const key of keys) if (choices[key]) f['social_'+key]='on';
+    const saved=companionFields(f,{social}).social;
+    return configFromSaved(JSON.parse(JSON.stringify({social:saved}))).social;
+  };
+  const fresh=configFromSaved({}).social;
+  assert.equal(presenceControls(fresh).presenceEnabled,false);
+  assert.deepEqual(keys.map(k=>submit(fresh,true)[k]),[true,true,true]);
+  for(const [activity,groupActivity,publicGuestGames] of [[true,false,false],[true,true,false],[false,false,true],[true,false,true],[true,true,true]]){
+    const old=configFromSaved({social:{activity,groupActivity,publicGuestGames}}).social;
+    assert.deepEqual(presenceControls(old),{presenceEnabled:true,activity,groupActivity,publicGuestGames});
+    const off=submit(old,false);
+    assert.equal(off.voiceSignals,true);
+    assert.deepEqual(keys.map(k=>off[k]),[false,false,false]);
+    const client=makeClient({social:off});
+    assert.equal(client.options.intents.has(GatewayIntentBits.GuildPresences),false);
+    await client.destroy();
+    const again=submit(submit(off,false),true);
+    assert.deepEqual(keys.map(k=>again[k]),keys.map(k=>old[k]));
+  }
+  assert.throws(()=>companionFields({socialSettings:'2',social_presenceEnabled:'on'},{}),/至少选择/);
 });

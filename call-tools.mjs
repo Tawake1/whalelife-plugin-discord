@@ -188,7 +188,9 @@ export function callTools({ctx,client,signal,config,sessionFor}) {
         pending=p;
         const output=await Promise.race([cancelled.promise,ctx.sessions.runTransient({
           sessionId:p.id,persona:p.persona,permission:'ask',origin:{platform:'Discord',action:tag},
-          context:{mode:'isolated',tools},signal:lifetime,text:prompt+'未选工具时，'+extra,
+          context:{mode:'isolated',tools},signal:lifetime,text:prompt+
+            (data.通话类型 ? '选工具前先判断发言对象。本人发言仅标明说话人的身份。对队友的请求、游戏指挥、自言自语或对象不清时不要代为操作。' : '')+
+            '未选工具时，'+extra,
           task:{data:{...data,本人发言:owner,可查看图片:Boolean(c.social.pictures && c.imageMode!=='off'),
             文字频道:rooms.map((room,i)=>[i+1,shorten(room.name,60)])}}
         })]);

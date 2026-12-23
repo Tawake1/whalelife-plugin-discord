@@ -163,3 +163,18 @@ test('好友发言、房间暂停、权限变化或中止均不能打字，投�
     assert.equal(s.requests.length,['unknown','forbidden'].includes(mode)?1:0);
   }
 });
+
+test('自然倾听与通话工具共用任务，先判断受众，不因本人正在说话就替队友操作',async()=>{
+  const s=fixture();
+  let request;
+  s.choose=async(session,opts)=>{request=opts;};
+  const ask=s.prepare(s.call,s.turn);
+  await ask(s.turn.roster.peer,'自然倾听',{通话类型:'多人',开口者:'成员1',刚听到:'队友帮我看看左边'},s.controller.signal);
+  assert.match(request.text,/选工具前先判断发言对象.*对象不清时不要代为操作/);
+  assert.equal(request.task.data.本人发言,true);
+  assert.equal(request.task.data.通话类型,'多人');
+  assert.equal(s.turn.choice,undefined);
+  assert.deepEqual(s.requests,[]);
+  await s.run();
+  assert.doesNotMatch(request.text,/选工具前先判断发言对象/);
+});

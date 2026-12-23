@@ -37,19 +37,57 @@ export function createDialogue(speakers) {
   const ids = [...speakers];
   const label = id => id ? '成员' + (ids.indexOf(id)+1) : '主动找话题';
   const history = [];
+  const historyMs = 90_000;
   let interrupted,disposed=false;
   function clear() {
     disposed=true;
+    for (const line of history) clearTimeout(line.timer);
     history.length=0;
     interrupted=undefined;
   }
-  function remember(sender, text) {
-    history.push({at:Date.now(), speaker:sender ? label(sender) : '鲸鲸', text:text.slice(-400)});
-    if (history.length > 6) history.shift();
+  function remember(sender, text, respondingTo, pending) {
+    if (disposed) return;
+    const line={at:Date.now(),speaker:sender ? label(sender) : '鲸鲸',text:text.slice(-400),
+      after:respondingTo ? label(respondingTo) : undefined,pending};
+    history.push(line);
+    if (history.length > 6) clearTimeout(history.shift().timer);
+    line.timer=setTimeout(()=>{
+      const index=history.indexOf(line);
+      if (index>=0) history.splice(index,1);
+    },historyMs).unref();
   }
-  function listening(sender,speech) {
-    return {在场人数:ids.length,开口者:label(sender),刚听到:speech.slice(-1200),
-      近期发言:history.filter(line=>Date.now()-line.at<90_000).map(({speaker,text})=>[speaker,text])};
+  // Only these entries haven't reached the host conversation yet. Keep local identity
+  // out of the isolated judge and consume it once, without erasing turn-taking history.
+  function overheard({sender,nickname},heard,feedback) {
+    remember(sender,heard,undefined,{说话人:nickname || sender,账号:sender});
+    if (feedback) remember(null,feedback,sender,true);
+  }
+  function background(now=Date.now()) {
+    return history.filter(line=>line.pending && now-line.at<historyMs).map(line=>
+      line.pending===true ? {你当时的回应:line.text} : {...line.pending,原话:line.text});
+  }
+  function consume() {
+    for (const line of history) line.pending=undefined;
+  }
+  function unfinished(now) {
+    return interrupted && now-interrupted.at<300_000 ? interrupted : undefined;
+  }
+  function listening(sender,speech,names,now=Date.now()) {
+    const recent=history.filter(line=>now-line.at<historyMs);
+    const data={在场人数:ids.length,开口者:label(sender),刚听到:speech.slice(-1200)};
+    // The floor judge and standalone tool picker retain their compact history.
+    if (!names) return {...data,近期发言:recent.map(({speaker,text})=>[speaker,text])};
+    // The decision sees metadata only. Never expose unplayed text or consume the
+    // one-shot reply hint here, even when a tool shares this decision.
+    const pending=unfinished(now);
+    if (pending) data.你有未说完的话={
+      原先回答:pending.data.原先回答,距今秒数:Math.max(0,Math.floor((now-pending.at)/1000))
+    };
+    return {...data,通话类型:ids.length>1?'多人':'一对一',你的称呼:names,
+      近期发言:recent.map(({at,speaker,text,after})=>({
+        发言人:speaker==='鲸鲸'?'你':speaker,内容:text,距今秒数:Math.max(0,Math.floor((now-at)/1000)),
+        ...(after ? {接续谁的发言:after} : {})
+      }))};
   }
   function snapshot(playback, sender, speech, names) {
     return {
@@ -64,7 +102,7 @@ export function createDialogue(speakers) {
     if (disposed) return;
     const {parts,index,completed} = playback;
     const spoken = parts.slice(0,completed).join('');
-    if (spoken) remember(null,spoken);
+    if (spoken) remember(null,spoken,playback.sender,playback.aside);
     if (completed === parts.length) return;
     interrupted = {at:Date.now(),data:{
       原先回答:label(playback.sender), 已讲完:spoken.slice(-180),
@@ -73,14 +111,14 @@ export function createDialogue(speakers) {
     }};
   }
   function annotate(text,sender) {
-    const pending = interrupted;
+    const pending = unfinished(Date.now());
     interrupted = undefined;
-    if (!pending || Date.now()-pending.at >= 300_000) return text;
+    if (!pending) return text;
     const hint = '【通话播放提示】你之前的回复被打断，历史里的全文没有播完。先听对方说，按你的性格和话题决定何时自然接续。话题变了就放下，不要照读提示或重播全文。\n'
       + JSON.stringify({...pending.data,当前发言人:sender ? label(sender) : undefined}) + '\n';
     return hint.length+text.length <= 16000 ? hint+text : text;
   }
-  return {remember,listening,snapshot,ended,annotate,clear};
+  return {remember,overheard,background,consume,listening,snapshot,ended,annotate,clear,memberLabel:label};
 }
 
 export async function judgeFloor(ctx, model, data, lifetime, timeout = 2500) {
@@ -113,7 +151,7 @@ export async function playReply({turn, text, model, signal, synthesize, play, st
   const stop = new AbortController();
   const lifetime = new AbortController();
   const delivery = AbortSignal.any([signal,stop.signal,lifetime.signal]);
-  const state = {parts,model,sender:turn.sender,index:0,completed:0,stop,signal:delivery,roster:turn.roster};
+  const state = {parts,model,sender:turn.sender,aside:turn.initiative,index:0,completed:0,stop,signal:delivery,roster:turn.roster};
   const prepare = async part => {
     try { return {audio:await synthesize(part,delivery)}; }
     catch (error) { return {error}; }
@@ -182,10 +220,9 @@ export async function suggestTopic(ctx,sessionId,persona,count,signal) {
   const answer = await ctx.sessions.runTransient({
     sessionId,persona,permission:'off',signal:timeout,origin:{platform:'Discord',action:'通话主动找话题'},
     task:{data:{在场人数:count}},
-    text:'语音房里安静了一会儿。没有人发来新消息。按你的人格和本次通话的气氛决定要不要开口。' +
-      '如果有人说要离开、想安静、正在忙，或者没有自然的话题，只输出 SKIP。' +
-      '否则顺着刚才的对话分享一句小事或问一个轻松的问题，限一句口语，不要催促回应、重复问题或描述沉默。' +
-      '多人在场时只聊大家共同谈过的话题，不透露私聊内容。只输出可以直接说出口的话或 SKIP。'
+    text:'语音房里安静了一会儿，没有新消息。按人格和通话气氛，输出一句可直接说出口的话（单行，最多 240 字符）或 SKIP。'+
+      '有人表示要离开、想安静或正忙时，只输出 SKIP。刚才的提问或邀请还没人回应时也选 SKIP。'+
+      '多人只聊共同谈过的话题，不透露私聊内容。不要催回应、重复问题或描述沉默。'
   });
   timeout.throwIfAborted();
   const line = answer?.trim();

@@ -5,7 +5,7 @@ import { defaultImageLimitMiB, hostImageLimitMiB, imageLimitFor, maxImageLimitMi
 
 import { bubbleDefaults, bubbleDelay, replyBubbles, validateBubbles } from './bubbles.mjs';
 import { VoiceNotice } from './voice.mjs';
-import { socialFields } from './social.mjs';
+import { presenceControls, socialFields } from './social.mjs';
 import { pauseChoices, topicChoices } from './call-dialogue.mjs';
 import { voiceChannelIds } from './voice-channels.mjs';
 import { englishMarkup, notice } from './locale.mjs';
@@ -277,7 +277,7 @@ function setupGuide(firstRun) {
       <div id="step-daily">${daily}</div>
       <div id="step-voice" hidden>在<a href="#voice">听与说</a>选择语音模型。想进<a href="#voice-rooms">语音房</a>还需指定私信用户和频道。语音会交给模型处理，可能收费。</div>
       <div id="step-proactive" hidden>想让她主动私信，请先绑定<a href="#dm">私聊会话</a>，再授权<a href="#social-auto">自主性插件</a>。群聊可按<a href="#channel-hub">频道</a>开启主动搭话。判断可能收费。</div>
-      <div id="step-presence" hidden>在<a href="#social-presence">在场感</a>选择允许她了解的状态。在线状态和游戏需另开 Presence Intent。</div>
+      <div id="step-presence" hidden>在<a href="#social-presence">在场感</a>打开「状态感知」即可使用在线状态和游戏名。请先开启 Presence Intent。</div>
     </div>
   </details>`;
 }
@@ -310,8 +310,9 @@ export function setupPage(ctx, api) {
     const { config: c, autonomyStatus, status, lastError, online, personas, account, ttsModels = [], speechModels = [], listeningModels = [], imageModels, imageReport } = state;
     const tools=['callMembers','callHistory','callWrite','callLeave','callWait'];
     const toolsUnavailable=state.toolsSupported===false;
+    const checks={...c.social,...presenceControls(c.social)};
     const allow = (key,label,help,detail='') => '<div class="social-rule"><label class="check"><input name="social_'+key+'" type="checkbox" '+
-      (c.social[key] ? 'checked' : toolsUnavailable && tools.includes(key) ? 'disabled' : '')+'>'+label+'</label>'+
+      (checks[key] ? 'checked' : toolsUnavailable && tools.includes(key) ? 'disabled' : '')+'>'+label+'</label>'+
       (detail ? '<small data-tip>'+detail+'</small>' : '')+(help ? '<small>'+help+'</small>' : '')+'</div>';
     const options = personas.map(p => '<option value="' + dataText(p.id) + '"' +
       (p.id === c.persona ? ' selected' : '') + '>' + dataText(p.name) + '</option>').join('');
@@ -466,20 +467,20 @@ export function setupPage(ctx, api) {
     <label class="check"><input name="customEmojis" type="checkbox" ${c.customEmojis ? 'checked':''}>使用本服务器的自定义表情</label>
     <p class="help" data-tip>她能按名称在正文里使用静态和动态表情。打开「社交与陪伴」里的表情回应后，也可以直接点在消息上。</p>
     </div></section>
-    <section id="social">${heading('social')}${hidden('socialSettings','1')}
+    <section id="social">${heading('social')}${hidden('socialSettings','2')}
     ${subnav('社交与陪伴',[['social','日常互动'],['social-auto','自主性插件'],['social-presence','在场感'],['social-call','语音陪伴']])}
     <div data-pane="social">
     <div class="card"><h3 id="proactive-heading">允许主动搭话</h3>
-    <p class="help">没人 @ 她时，她也可以决定是否接话。判断可能产生模型费用。点文字频道旁的气泡即可开关。</p>
+    <p class="help">没人 @ 她时，她也能选择接哪句话、引用回复或旁听。判断可能产生模型费用。点文字频道旁的气泡即可开关。</p>
     <div class="social-channel-entry"><span id="social-channel-count" role="status"></span><a href="#channel-hub">管理频道 →</a></div>
     </div>
     <details class="card interactions" id="emoji-settings">
     <summary><span>表情与贴纸</span><small id="emoji-count">已开启 ${[c.reactions,c.social.stickers,c.social.feedback].filter(Boolean).length}/3</small><span class="disclosure" aria-hidden="true"></span></summary>
     <div class="interaction-options">
     <label class="check"><input name="reactions" type="checkbox" ${c.reactions ? 'checked':''}>允许她给消息点表情</label>
-    <p class="help">她可以只点一个表情，也可以点完再回复。服务器里请给 Bot「添加反应」和「读取消息历史」权限。点不了时会改发原文。</p>
+    <p class="help">她可以给来信点表情，主动搭话时也能选择近期的一条。服务器里请给 Bot「添加反应」和「读取消息历史」权限。</p>
     ${allow('stickers','允许她发送 Discord 贴纸','','使用当前服务器的可用贴纸，私信使用 Discord 提供的标准贴纸。')}
-    ${allow('feedback','让她留意你点的表情','会接收表情事件。仅在半小时内的同一会话参考最近三项反馈。','你给她的回复点表情后，再次聊天时她能看到。点表情不会单独触发回复。')}
+    ${allow('feedback','让她留意你点的表情','会接收表情事件。仅在半小时内的同一会话参考最近三项反馈。','再次聊天时她能看到你点的表情。允许主动搭话的频道里，她也能用本轮成员编号分辨谁给她点了表情。点表情不会单独触发回复。')}
     </div></details>
     <div class="card"><h3>私聊与通话</h3>
     ${allow('share','私聊与一对一通话接着聊','切换时带上半小时内最近一轮的文字节选。不会带入多人通话。此时好友加入会停止一对一播报。')}
@@ -503,8 +504,13 @@ export function setupPage(ctx, api) {
     </div><div data-pane="social-presence">
     <div class="card">
     <p class="help">通话前请先告知好友，语音回复全房可听。切换游戏、闭麦或共享屏幕不会触发播报。</p>
-    ${allow('activity','留意我的在线状态和游戏','先在 Discord Developer Portal → Bot 打开 Presence Intent。仅将本人公开状态和游戏名用于一对一通话和已绑定的自主性判断。','只使用已设置频道所在服务器的状态。隐身和离线无法区分。')}
-    ${allow('voiceSignals','留意闭麦、耳聋和屏幕共享','每轮通话时可参考在场成员的当前状态，看不到共享画面。以上两项通话参考需要 WhaleLife v0.1.22 或更新版本。')}
+    ${allow('presenceEnabled','状态感知','先在 Discord Developer Portal → Bot 开启 Presence Intent。首次开启默认将你的公开状态和游戏名用于通话和已绑定的自主性判断，并将同房好友的公开游戏名发给聊天模型。','关闭后停止读取在线状态和游戏名，保留下方选择。闭麦和屏幕共享由独立开关控制。')}
+    <div id="presence-options"${checks.presenceEnabled?'':' hidden'}>
+    ${allow('activity','留意我的在线状态和游戏','用于一对一通话和已绑定的自主性判断。','只使用已设置频道所在服务器的状态。隐身和离线无法区分。')}
+    ${allow('groupActivity','多人通话也使用我的状态和游戏','需先开启上面的选项。她可能在大家面前提到你的状态和游戏名。')}
+    ${allow('publicGuestGames','自动留意通话好友的公开游戏','只看同房好友对 Bot 公开的游戏名。回复全房可听，请先告知好友。','开启后，在内存中暂存通话名单内最多 4 位好友在指定服务器的最新公开游戏名。无需好友操作，不保存历史。')}
+    </div>
+    ${allow('voiceSignals','留意闭麦、耳聋和屏幕共享','仅参考在场成员的状态，看不到共享画面。以上通话状态参考需 WhaleLife v0.1.22 或更新版本。')}
     ${allow('memberChanges','留意好友进出语音房','仅限通话好友。','她可以开口，也可以安静。判断可能产生模型费用。有人先说话、开启安静陪伴、多人叫名或免打扰时不主动接话。')}
     ${allow('textVoice','我打字，她用语音回','仅在当前语音房接收在场成员的纯文字。开启<a href="#channel-hub">消息内容权限</a>后可直接打字。','在语音房文字区 @ 她即可。仍遵守叫名规则，好友加入会中止当前文字的播报。')}
     </div>
@@ -514,12 +520,12 @@ export function setupPage(ctx, api) {
     ${[['quiet','安静陪伴'],['normal','正常聊天（默认）'],['active','主动陪伴']].map(([value,name])=>
       '<option value="'+value+'" '+(value===companionMode(c)?'selected':'')+'>'+name+'</option>').join('')}
     </select><small id="companion-help" role="status"></small></div></div>
-    <div class="field" id="topic-delay"><label for="callTopicSeconds">等待多久再找话题</label><div>
+    <div class="field" id="topic-delay"><label for="callTopicSeconds">安静时主动搭话</label><div>
     <select id="callTopicSeconds" name="callTopicSeconds" aria-describedby="topic-help">
     ${topicChoices.filter(([seconds])=>seconds>0).map(([seconds,label])=>'<option value="'+seconds+'" '+(seconds===(c.callTopicSeconds || 300)?'selected':'')+'>'+label+'</option>').join('')}
-    </select><small id="topic-help">会额外调用聊天模型。没人接话就不再追问，两次尝试至少间隔 3 分钟。多人通话开启「叫到她的名字才回应」时不会主动找话题。</small></div></div>
+    </select><small id="topic-help">到时会额外调用一次聊天模型，她也可以保持安静。没人接话就不再尝试，两次判断至少间隔 3 分钟。多人点名模式下不触发。</small></div></div>
     <div id="listening-options">
-    ${allow('naturalListening','自然倾听','她可以安静听、轻声附和或正常回应。会将本句和近期通话片段额外发给聊天模型，可能增加费用。请先告知好友。','你接着说，她就停下附和继续听。直接叫名、打字、通话看图和多人点名模式仍按原规则回应。')}
+    ${allow('naturalListening','自然倾听','她可以听、附和、接话，也能按自己的兴趣引导讨论或开启话题。会将本句、近期通话片段、打断提示和已授权的通话状态额外发给聊天模型，可能增加费用。请先告知好友。','你接着说，她就停下附和继续听。直接叫名、打字、通话看图和多人点名模式仍按原规则回应。')}
     <div id="listening-gestures">
     ${allow('callGestures','允许在语音房文字区发表情或贴纸','只发单个表情或本服可用贴纸。能查看文字区的人即使没进通话也可能看到。','需要发送消息权限。贴纸还需开启「日常互动」中的发送贴纸。免打扰或文字区暂停期间不会发送。')}
     </div></div>

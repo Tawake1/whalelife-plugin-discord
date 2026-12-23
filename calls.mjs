@@ -10,7 +10,7 @@ import { asksToStop, callAliases, createCallContext, directlyAddressed, isFollow
 import { voiceChannelIds } from './voice-channels.mjs';
 import { containsSpeech } from './voice-activity.mjs';
 import { imageAttachments } from './images.mjs';
-import { memberChange, roomReference } from './presence.mjs';
+import { guestActivities, memberChange, roomReference } from './presence.mjs';
 import { quietHours } from './social.mjs';
 import { addressesBot, snowflake } from './transport.mjs';
 
@@ -59,12 +59,16 @@ export function createCalls({ctx, client, config, signal, receive, notify, bridg
   }
   const roomIds = voiceChannelIds(config.callChannel);
   const allowedGuests = callGuestIds(config.callGuest,config.owner);
+  const games=config.social?.publicGuestGames && allowedGuests.length && ctx.sessions?.registerContextProvider
+    ? guestActivities(client,roomIds,allowedGuests) : undefined;
   function rosterFor(channel) {
     const states = channel.guild.voiceStates.cache;
     const guests = allowedGuests.filter(id => id !== client.user.id && states.get(id)?.channelId === channel.id).sort();
     const speakers = new Set([config.owner,...guests]);
     const base = 'call:'+channel.guild.id+':'+channel.id+':'+config.owner;
-    return {speakers,pictures:new Map(),dialogue:createDialogue(speakers),probes:new Map(),capturing:new Set(),context:createCallContext(),peer:guests.length ? base+':guest:'+guests.join(':') : base};
+    const dialogue=createDialogue(speakers);
+    const guestTitles=games && guests.length ? identify=>games.titles(channel,speakers,identify) : undefined;
+    return {speakers,guestTitles,pictures:new Map(),dialogue,probes:new Map(),capturing:new Set(),context:createCallContext(dialogue),peer:guests.length ? base+':guest:'+guests.join(':') : base};
   }
   function discardPictures(roster) {
     for (const picture of roster?.pictures.values() ?? []) {
@@ -149,7 +153,7 @@ export function createCalls({ctx, client, config, signal, receive, notify, bridg
     const turn = call.turn;
     if (!turn) return;
     const privateReply=turn.typed || turn.choice || turn.picture?.attached || ((bridge || activity) && turn.roster.speakers.size===1);
-    if (turn.topic || !turn.delivering || !call.driver.isPlaying() ||
+    if (turn.roster.guestTitles || turn.topic || !turn.delivering || !call.driver.isPlaying() ||
         (joined && (privateReply || !config.finishReplyOnJoin))) turn.controller.abort();
   }
   const guildLost = guild => {
@@ -294,8 +298,17 @@ export function createCalls({ctx, client, config, signal, receive, notify, bridg
           turn.roster.invitation = undefined;
         }
         const ask=!resumed && !paused(call) && !turn.roster.pictures.has(turn.sender) && prepareTools?.(call,turn);
-        if (!resumed && turn.canListen && !directlyAddressed(speech,names()) && !turn.roster.pictures.has(turn.sender)) {
-          const handled = await naturalListening({ctx,config,client,call,turn,heard,ask:ask||considerListening,volume,
+        const listenNames=!resumed && turn.canListen ? names() : undefined;
+        if (listenNames && !directlyAddressed(speech,listenNames) && !turn.roster.pictures.has(turn.sender)) {
+          const handled = await naturalListening({ctx,config,client,activity,call,turn,heard,names:listenNames,ask:ask||considerListening,volume,
+            lead:text=>{
+              if (!uninterrupted(call,turn)) return false;
+              // Cancel if a human starts before playback. Once audible, use the normal floor judge.
+              turn.topic=true;
+              turn.initiative=true;
+              turn.readable=()=>!paused(call) && !quietHours(config.social);
+              return playText(call,turn,text,turn.signal);
+            },
             paused:()=>paused(call),step:message=>step(turn,message),
             current:()=>!turn.signal.aborted && active===call && turn.roster===call.roster &&
               roomMatches(call.channel,turn.roster.speakers,client.user.id)});
@@ -311,7 +324,7 @@ export function createCalls({ctx, client, config, signal, receive, notify, bridg
         const reference=resumed ? ()=>'本人暂时离开后又开口了。你一直在房间里等候，顺着这句话自然回应。' :
           await prepareReference(call,turn);
         turn.signal.throwIfAborted();
-        let text = turn.roster.context.take(heard,prefix);
+        let text = turn.roster.context.take(heard,prefix,turn.listeningBackground);
         turn.roster.dialogue.remember(turn.sender,speech);
         text = turn.roster.dialogue.annotate(text,turn.sender);
         const solo=turn.roster.speakers.size===1;
@@ -327,7 +340,7 @@ export function createCalls({ctx, client, config, signal, receive, notify, bridg
         step(turn, '等待聊天模型回复');
         const result = await receive({peer:turn.roster.peer,sender:turn.sender,messageId:turn.messageId,
           ...(turn.nickname && {senderProfile:{nickname:turn.nickname}}),text},{signal:turn.signal},turn.picture,previous,
-          (reference || config.social?.voiceSignals || (solo && activity)) ? () => {
+          (reference || config.social?.voiceSignals || ((solo || config.social?.groupActivity) && activity) || turn.roster.guestTitles) ? () => {
             if (turn.signal.aborted || active!==call || call.roster!==turn.roster ||
                 !roomMatches(call.channel,turn.roster.speakers,client.user.id)) return '';
             if (reference) {
@@ -335,7 +348,7 @@ export function createCalls({ctx, client, config, signal, receive, notify, bridg
               if (note) turn.referenced=true;
               return note;
             }
-            return roomReference(call.channel.guild,turn.roster.speakers,turn.sender,config.social,activity);
+            return roomReference(call.channel.guild,turn.roster.speakers,turn.sender,config.social,activity,turn.roster.guestTitles,config.owner);
           } : undefined);
         if (result.status !== 'sent') throw Error('通话回复未完成');
         if (turn.completedText && turn.referenced && uninterrupted(call,turn)) {
@@ -352,8 +365,7 @@ export function createCalls({ctx, client, config, signal, receive, notify, bridg
         }
         if (solo && !turn.readRoom && call.roster===turn.roster && !turn.signal.aborted)
           bridge?.remember('solo',speech,turn.completedText);
-        if (!call.waiting && turn.completedSession && !turn.addressedOnly && !call.queue.length &&
-            active === call && call.roster === turn.roster && !turn.signal.aborted)
+        if (!call.waiting && turn.completedSession && !turn.addressedOnly && uninterrupted(call,turn))
           call.topics.afterReply({roster:turn.roster,sessionId:turn.completedSession},interaction().callTopicSeconds);
       } catch (error) {
         failed(turn,error);
@@ -665,6 +677,7 @@ export function createCalls({ctx, client, config, signal, receive, notify, bridg
       return part.startsWith(prefix) ? notice(prefix,interaction().language)+part.slice(prefix.length) : notice(part,interaction().language);
     }).join(' · '), lastSpeech}; },
     disconnect() { end(active,'语音通话已断开。'); },
+    games,
     serverControl(input,guildId,action) {
       const guild = client.guilds.cache.get(guildId);
       const allowed = roomIds.filter(id => guild?.channels.cache.has(id));

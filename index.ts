@@ -7,7 +7,7 @@ import { startPlugin } from './plugin.mjs';
 export function makeClient({ replyIntent = false, callChannel = '', social = {} } = {}) {
   return new Client({
     intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildExpressions, GatewayIntentBits.GuildMessages, GatewayIntentBits.DirectMessages,
-      ...(social.activity ? [GatewayIntentBits.GuildPresences] : []),
+      ...(social.activity || social.publicGuestGames ? [GatewayIntentBits.GuildPresences] : []),
       ...(social.feedback ? [GatewayIntentBits.DirectMessageReactions,GatewayIntentBits.GuildMessageReactions] : []),
       ...(callChannel ? [GatewayIntentBits.GuildVoiceStates] : []),
       ...(replyIntent ? [GatewayIntentBits.MessageContent] : [])],

@@ -19,9 +19,21 @@ export function presenceControls(social=socialDefaults) {
     publicGuestGames:preset.publicGuestGames===true};
 }
 
+// Before dev.4 the same preference applied to both room sizes.
+export function callListening(social,group) {
+  return (group ? social?.groupListening ?? social?.naturalListening : social?.naturalListening) === true;
+}
+
+export function groupResponse(config) {
+  return config.callOnName ? 'name' : callListening(config.social,true) ? 'natural' : 'always';
+}
+
 export function socialFields(f, previous) {
   // v1 forms were opened before the master switch was added.
-  if (f.socialSettings !== '1' && f.socialSettings !== '2') return previous;
+  if (f.socialSettings !== '1' && f.socialSettings !== '2') {
+    if (f.groupResponse!==undefined) throw Error('请重新选择多人接话方式。');
+    return previous;
+  }
   const flags=Object.fromEntries(socialFlags.map(key=>[key,f['social_'+key] === 'on']));
   if (!flags.activity) flags.groupActivity=false;
   if (f.socialSettings==='2') {
@@ -33,7 +45,11 @@ export function socialFields(f, previous) {
       for (const key of presenceKeys) flags[key]=false;
     }
   }
-  if (!flags.naturalListening) flags.callGestures=false;
+  if (f.groupResponse!==undefined) {
+    if (!['natural','name','always'].includes(f.groupResponse)) throw Error('请重新选择多人接话方式。');
+    flags.groupListening=f.groupResponse==='natural';
+  }
+  if (!flags.naturalListening && !flags.groupListening) flags.callGestures=false;
   return {
     ...flags,
     channels:[...new Set((f.socialChannels || '').trim().split(/[\s,，]+/).filter(Boolean))],
@@ -45,7 +61,7 @@ export function validateSocial(config) {
   const s = config.social ?? socialDefaults;
   if (!Array.isArray(s.channels) || !s.channels.every(id=>snowflake(id) && config.channels.includes(id)) ||
       s.channels.length > 32) throw Error('自主参与最多 32 个频道，请先将这些 ID 加入「频道与权限 → 文字频道」。');
-  if (socialFlags.some(k=>typeof s[k] !== 'boolean')) throw Error('请检查社交与陪伴权限。');
+  if ((s.groupListening!==undefined && typeof s.groupListening!=='boolean') || socialFlags.some(k=>typeof s[k] !== 'boolean')) throw Error('请检查社交与陪伴权限。');
   if (s.callInvite && (!config.owner || !voiceChannelIds(config.callChannel).length))
     throw Error('主动邀请通话需要先设置本人私信 ID 和「频道与权限 → 语音频道」。');
   if (s.callHistory && !config.replyIntent)
@@ -468,7 +484,7 @@ export function createSocial({ctx,run,signal,config,online}) {
     return result?.view===true;
   }
   async function considerListening(peer,prompt,data,abort) {
-    if (!settings.naturalListening || abort.aborted) return;
+    if (!callListening(settings,data.在场人数>1) || abort.aborted) return;
     const {id}=await run.handle.context(peer);
     return ask(id,prompt,data,abort);
   }

@@ -1,6 +1,6 @@
 id: discord
 name: Discord
 description: 在 Discord 私信、指定频道和讨论串中与鲸鲸聊天，支持识图、私信语音及一对一和好友语音通话
-version: 1.0.2
+version: 1.0.3
 apiVersion: "1"
 optionalDepends: [autonomy]

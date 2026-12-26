@@ -23,7 +23,11 @@ test('语言兼容旧配置、英文引导保留用户数据和脚本 CSP，反�
   assert.ok(html.includes('&#36830;&#25509;&lt;') && !html.includes('SECRET-DO-NOT-SEND'));
   assert.match(html,/for="callTopicSeconds">After a pause/);
   assert.match(html,/speak or stay quiet/);
-  assert.match(html,/guide the conversation/);
+  assert.match(html,/Group call responses/);
+  assert.match(html,/fast model with reasoning turned off/);
+  assert.match(html,/Natural listening or call tools may add a decision/);
+  assert.match(html,/Natural listening in one-on-one calls/);
+  assert.match(html,/Join naturally[\s\S]*When addressed[\s\S]*Reply every time/);
   assert.match(html,/Use my status and game in group calls/);
   assert.ok(html.includes('Presence sensing') && html.includes('id="presence-options" hidden'));
   assert.match(notice('请在「在场感」中至少选择一种状态，或关闭「状态感知」。','en'),/^Select at least one/);

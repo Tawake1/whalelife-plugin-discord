@@ -54,6 +54,44 @@ export function setupChannelHub(labels) {
     if (tag === 'button') node.type = 'button';
     return node;
   };
+  // Keep one hint outside the animated, clipped channel groups.
+  const tip = el('div','hub-bubble-tip');
+  tip.hidden = true;
+  tip.setAttribute('aria-hidden','true'); // aria-description on each switch carries the same text.
+  document.body.append(tip);
+  const header = document.querySelector('.topbar');
+  const saveBar = document.getElementById('save-bar');
+  let anchor, hintTimer;
+  function hideHint() {
+    clearTimeout(hintTimer);
+    anchor = null;
+    tip.hidden = true;
+  }
+  function positionHint() {
+    if (!anchor) return;
+    const rect = anchor.getBoundingClientRect();
+    const top = Math.max(0,header?.getBoundingClientRect().bottom || 0);
+    const bottom = saveBar && !saveBar.hidden ? saveBar.getBoundingClientRect().top : innerHeight;
+    if (!rect.width || rect.bottom <= top || rect.top >= bottom) return hideHint();
+    tip.textContent = anchor.dataset.hint;
+    tip.hidden = false;
+    const x = rect.left + (rect.width - tip.offsetWidth) / 2;
+    const y = rect.top - tip.offsetHeight - 7;
+    const below = rect.bottom + 7;
+    const flip = y < top + 4 && bottom - rect.bottom > rect.top - top;
+    tip.style.left = Math.max(8,Math.min(x,document.documentElement.clientWidth-tip.offsetWidth-8))+'px';
+    tip.style.top = Math.max(4,Math.min(flip ? below : y,innerHeight-tip.offsetHeight-4))+'px';
+  }
+  function showHint(button,delay) {
+    hideHint();
+    anchor = button;
+    if (delay) hintTimer = setTimeout(positionHint,320);
+    else positionHint();
+  }
+  function followHint() { if (!tip.hidden) positionHint(); }
+  window.addEventListener('resize',followHint);
+  document.addEventListener('scroll',followHint,true);
+  document.addEventListener('keydown',event=>{ if (event.key==='Escape') hideHint(); });
   const selected = row => row.explicit || row.inherited || row.participate;
   function write(field,id,on) {
     const ids = channelIds(field.value);
@@ -207,7 +245,14 @@ export function setupChannelHub(labels) {
     if (bubble) {
       bubble.setAttribute('role','switch');
       bubble.setAttribute('aria-label',ui('允许主动搭话 · ')+[row.server,row.name || row.id].filter(Boolean).join(' / '));
-      bubble.addEventListener('click',()=>toggleBubble(row,bubble));
+      bubble.addEventListener('pointerenter',event=>{
+        if (event.pointerType==='mouse') showHint(bubble,!matchMedia('(prefers-reduced-motion: reduce)').matches);
+      });
+      bubble.addEventListener('focus',()=>{ if (bubble.matches(':focus-visible')) showHint(bubble,false); });
+      for (const event of ['pointerleave','blur','pointercancel']) bubble.addEventListener(event,()=>{
+        if (anchor===bubble) hideHint();
+      });
+      bubble.addEventListener('click',()=>{ hideHint();toggleBubble(row,bubble); });
       actions.append(bubble);
     }
     const main = toggle(row,voice ? callChannel : channels,
@@ -230,6 +275,7 @@ export function setupChannelHub(labels) {
         bubble.setAttribute('aria-disabled',String(!enabled && Boolean(blocked)));
         bubble.dataset.hint = enabled ? ui('关闭主动搭话') : blocked || ui('允许主动搭话');
         bubble.setAttribute('aria-description',bubble.dataset.hint);
+        if (anchor===bubble) followHint();
       }
     }
     return {box,update,expand:checks.expand};
@@ -261,6 +307,7 @@ export function setupChannelHub(labels) {
     }
     const groups = new Map();
     displayed = new Map();
+    hideHint();
     list.replaceChildren();
     for (const row of page) {
       const key = row.serverId || '';
@@ -332,6 +379,7 @@ export function setupChannelHub(labels) {
     const next = root.classList.contains('inactive') ? null : root.querySelector('[data-pane]:not([hidden])')?.dataset.pane;
     if (tab === next) return;
     const entering = !tab;
+    hideHint();
     tab = next;
     displayed.clear();
     if (!tab) { pending?.abort(); return; }
@@ -451,16 +499,11 @@ button.hub-bubble { display:grid; place-items:center; position:relative; padding
 button.hub-bubble[aria-disabled=true] { color:#777c8f; cursor:not-allowed }
 button.hub-bubble[aria-disabled=false]:hover { background:#414452; color:#d6daee }
 .hub-bubble[data-enabled=true]:is(:hover:enabled,:focus-visible) { color:var(--on); background:#213e39 }
-.hub-bubble::after { content:attr(data-hint); pointer-events:none; position:absolute; right:-3rem; bottom:calc(100% + .36rem);
-  z-index:2; visibility:hidden; padding:.37rem .7rem; border:1px solid #4a4c5b; color:var(--ink);
+.hub-bubble-tip { pointer-events:none; position:fixed; z-index:12; text-align:center;
+  padding:.37rem .7rem; border:1px solid #4a4c5b; color:var(--ink);
   background:#17181f; box-shadow:0 4px 14px #0004; font-size:.85rem; font-weight:500; border-radius:.5rem;
-  width:max-content; max-width:calc(100vw - 8rem) }
-.hub-bubble:focus-visible::after { visibility:visible }
-@media(hover:hover) {
-  .hub-bubble:hover::after { visibility:visible }
-}
+  width:max-content; max-width:min(21rem,calc(100vw - 16px)) }
 @media(prefers-reduced-motion:no-preference) {
-  @media(hover:hover) { .hub-bubble:hover::after { transition:visibility 0s .35s } }
   @keyframes hub-wiggle {
     0%,100% { transform:translateX(0) }
     18% { transform:translateX(-2.3px) }

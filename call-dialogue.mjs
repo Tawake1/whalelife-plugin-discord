@@ -17,10 +17,27 @@ export function validateDialogue(config) {
 
 // Bound the extra TTS work even for pathological punctuation-heavy replies.
 export function speechParts(text, smart) {
-  if (!smart) return [text];
+  // Keep short explicit replies intact. For longer replies, both modes can
+  // overlap playback with synthesis even when the service buffers its output.
+  if (!smart && [...text].length<=28) return [text];
   const sentences = [];
   for (const {segment} of new Intl.Segmenter('zh',{granularity:'sentence'}).segment(text)) {
     if (!segment.trim()) continue;
+    if (!sentences.length) {
+      const chars=[...segment.trim()];
+      if (chars.length>28) {
+        const cut=chars.findIndex((ch,i)=>{
+          if (i<8 || i>=28 || chars.length-i<=6 || !/[，：；、,;:]/u.test(ch)) return false;
+          if (/[0-9]/u.test(chars[i-1]) && /[0-9]/u.test(chars[i+1])) return false;
+          if (/[,:;]/u.test(ch) && /https?:\/\/\S*$/iu.test(chars.slice(0,i).join(''))) return false;
+          return !/[/:，。！？；、”」]/u.test(chars[i+1]) && chars.slice(i+1).join('').trim().length>=6;
+        });
+        if (cut>=0) {
+          sentences.push(chars.slice(0,cut+1).join(''),chars.slice(cut+1).join('').trim());
+          continue;
+        }
+      }
+    }
     if (sentences.length < 24) sentences.push(segment.trim());
     else sentences[23] += segment;
   }
@@ -121,27 +138,42 @@ export function createDialogue(speakers) {
   return {remember,overheard,background,consume,listening,snapshot,ended,annotate,clear,memberLabel:label};
 }
 
-export async function judgeFloor(ctx, model, data, lifetime, timeout = 2500) {
-  const signal = AbortSignal.any([lifetime, AbortSignal.timeout(timeout)]);
-  if (signal.aborted) return;
+// Free-form transcripts, mentions and channel names can contain raw snowflakes
+// even though the roster itself is already numbered. Only mask judge inputs.
+export function isolatedCallData(data) {
+  return JSON.parse(JSON.stringify(data,(_,value)=>typeof value==='string'
+    ? value.replace(/<@!?[0-9]{17,20}>|[0-9]{17,20}/gu,'〔编号已隐藏〕') : value));
+}
+
+export async function judgeFloor(ctx,model,data,lifetime,timeout=2500,report=()=>{}) {
+  const signal=AbortSignal.any([lifetime,AbortSignal.timeout(timeout)]);
+  const reason=()=>lifetime.aborted ? 'cancelled' : 'timeout';
+  if (signal.aborted) { report(reason()); return; }
   // A provider that ignores AbortSignal must not hold up the next turn.
-  const cancelled = Promise.withResolvers();
+  const cancelled=Promise.withResolvers();
   signal.addEventListener('abort',cancelled.resolve,{once:true});
+  let outcome='error';
   try {
-    const result = await Promise.race([cancelled.promise,ctx.llm.chat({
-      model, signal, max_tokens:128, messages:[
-        {role:'system',content:instructions},{role:'user',content:JSON.stringify(data)}
+    const result=await Promise.race([cancelled.promise,ctx.llm.chat({
+      model,signal,max_tokens:512,messages:[
+        {role:'system',content:instructions},{role:'user',content:JSON.stringify(isolatedCallData(data))}
       ]
     })]);
-    if (signal.aborted || (result.finish_reason && result.finish_reason !== 'stop') || result.toolCalls?.length) return;
-    const action = result.text.trim();
-    if (['KEEP','FINISH','YIELD'].includes(action)) return action;
-  } catch { /* A failed classifier must never stop the player. */ }
-  finally { signal.removeEventListener('abort',cancelled.resolve); }
+    if (signal.aborted) return;
+    if (result?.finish_reason==='length') { outcome='truncated'; return; }
+    outcome='invalid';
+    if ((result?.finish_reason && result.finish_reason!=='stop') || result?.toolCalls?.length) return;
+    const action=typeof result?.text==='string' ? result.text.trim() : '';
+    if (['KEEP','FINISH','YIELD'].includes(action)) { outcome=action; return action; }
+  } catch { /* No retry: an old judgement may not interrupt a new reply. */ }
+  finally {
+    signal.removeEventListener('abort',cancelled.resolve);
+    report(signal.aborted ? reason() : outcome);
+  }
 }
 
 // Synthesize one sentence ahead. A deliberate stop is a completed delivery, never a retry.
-export async function playReply({turn, text, model, signal, synthesize, play, step}) {
+export async function playReply({turn, text, model, signal, synthesize, synthesizeFirst=synthesize, play, step}) {
   signal.throwIfAborted();
   if (text.length > 4096) {
     turn.trace.failedStage='tts';
@@ -151,26 +183,36 @@ export async function playReply({turn, text, model, signal, synthesize, play, st
   const stop = new AbortController();
   const lifetime = new AbortController();
   const delivery = AbortSignal.any([signal,stop.signal,lifetime.signal]);
-  const state = {parts,model,sender:turn.sender,aside:turn.initiative,index:0,completed:0,stop,signal:delivery,roster:turn.roster};
-  const prepare = async part => {
-    try { return {audio:await synthesize(part,delivery)}; }
+  let preview,finish=false;
+  const state = {parts,model,sender:turn.sender,aside:turn.initiative,index:0,completed:0,stop,signal:delivery,roster:turn.roster,
+    get finish() { return finish; },
+    set finish(value) { finish=value; if (value) preview?.abort(); }
+  };
+  const prepare = async (fn,part,signal) => {
+    try { return {audio:await fn(part,signal)}; }
     catch (error) { return {error}; }
   };
   try {
-    let next = prepare(parts[0]);
+    let next=prepare(synthesizeFirst,parts[0],delivery);
     for (let i=0;i<parts.length;i++) {
-      const {audio,error} = await next;
-      delivery.throwIfAborted();
-      if (error) { turn.trace.failedStage='tts'; throw error; }
-      state.index = i;
-      turn.delivering = true;
-      turn.playback = state;
-      step('正在播放');
-      if (i+1<parts.length) next = prepare(parts[i+1]);
-      await play(audio.data,delivery);
-      delivery.throwIfAborted();
-      state.completed = i+1;
-      if (state.finish) break;
+      const {audio,error}=await next;
+      try {
+        delivery.throwIfAborted();
+        if (error) { turn.trace.failedStage='tts'; throw error; }
+        state.index=i;
+        turn.delivering=true;
+        turn.playback=state;
+        step('正在播放');
+        if (i+1<parts.length) {
+          preview=new AbortController();
+          next=prepare(synthesize,parts[i+1],AbortSignal.any([delivery,preview.signal]));
+        }
+        await play(audio.stream ?? audio.data,delivery);
+        delivery.throwIfAborted();
+        state.completed=i+1;
+        if (state.finish) break;
+        preview=undefined;
+      } finally { await audio?.close?.(); }
     }
   } catch (error) {
     signal.throwIfAborted();
@@ -183,6 +225,7 @@ export async function playReply({turn, text, model, signal, synthesize, play, st
   }
   turn.roster.dialogue.ended(state);
   const done = state.completed === parts.length;
+  if (!done && turn.clock) turn.clock.data.outcome='interrupted';
   step(done ? '播放完成' : '播报已打断');
   return done;
 }

@@ -14,7 +14,7 @@ import { registerCommand, handleCommand, voiceCommand } from './commands.mjs';
 import { attachmentHint, describePictures, hostImageLimitMiB, imageAttachments, effectiveImageLimit, imageNote, messagePictures, maxImageLimitMiB, validImageLimit } from './images.mjs';
 import { expiredImage, scheduleReceiptCleanup } from './receipts.mjs';
 import { incomingTurns, defaultQuietMs, minQuietMs, maxQuietMs } from './incoming-turns.mjs';
-import { acceptsVoice, listeningConnection, synthesisConnection, synthesizeReply, speechConnection, readVoice, VoiceNotice } from './voice.mjs';
+import { closeVoiceDispatchers, acceptsVoice, listeningConnection, synthesisConnection, synthesizeReply, speechConnection, readVoice, VoiceNotice } from './voice.mjs';
 import { voiceChannelIds } from './voice-channels.mjs';
 import { callAliases } from './call-address.mjs';
 import { callGuestIds, createCalls } from './calls.mjs';
@@ -22,6 +22,7 @@ import { bubbleDefaults, validateBubbles } from './bubbles.mjs';
 import { validateDialogue } from './call-dialogue.mjs';
 import { setupPage } from './settings.mjs';
 import { notice } from './locale.mjs';
+import { createGuestProfiles, guestNotes } from './settings-guests.mjs';
 import { liveSetting } from './settings-theme.mjs';
 
 // The settings picker uses gateway metadata only. Never fetch messages or join a thread.
@@ -50,7 +51,7 @@ export function channelChoices(client) {
   return rows;
 }
 
-const defaults = { language:'zh-CN', social:socialDefaults, callTopicSeconds:0, stickers:true, lookupReplies:true, quoteImages:false, callPauseMs:2400, callInterrupt:'explicit', callJudge:'', callVolume:100, callNoiseFilter:'balanced', channelWaitMs:0, customEmojis:true, typing:true, reactions:true, bubbles:bubbleDefaults, enabled: false, callChannel:'', callGuest:'', callOnName:false, callAliases:'', finishReplyOnJoin:false, ttsModel:'', ttsVoice:'', voiceMode:'stt', listeningModel:'', sttModel:'', dmDebounce:true, dmQuietMs:defaultQuietMs, channelMerge:true, token: '', owner: '', channels: [], pausedRoutes: [], inheritThreads: false, replyIntent: false, imageReasoning: 'auto', imageTimeout: 120, imageModel: '', imageMode: 'auto', imageLimitsMiB: {}, persona: 'whale', revision: '' };
+const defaults = { language:'zh-CN', social:socialDefaults, callTopicSeconds:0, stickers:true, lookupReplies:true, quoteImages:false, callPauseMs:2400, callInterrupt:'explicit', callJudge:'', callVolume:100, callNoiseFilter:'balanced', callEarlyStt:false, channelWaitMs:0, customEmojis:true, typing:true, reactions:true, bubbles:bubbleDefaults, enabled: false, callChannel:'', callGuest:'', callOnName:false, callAliases:'', finishReplyOnJoin:false, ttsModel:'', ttsVoice:'', voiceMode:'stt', listeningModel:'', sttModel:'', dmDebounce:true, dmQuietMs:defaultQuietMs, channelMerge:true, token: '', owner: '', channels: [], pausedRoutes: [], inheritThreads: false, replyIntent: false, imageReasoning: 'auto', imageTimeout: 120, imageModel: '', imageMode: 'auto', imageLimitsMiB: {}, persona: 'whale', revision: '' };
 
 export function validate(config) {
   if (typeof config.enabled !== 'boolean' || typeof config.persona !== 'string' || !config.persona.trim() ||
@@ -97,7 +98,7 @@ export function validate(config) {
     throw Error('私信等待时间须为 ' + minQuietMs + ' 至 ' + maxQuietMs + ' 之间的整数毫秒。');
   if (!Number.isInteger(config.channelWaitMs ?? 0) || config.channelWaitMs < 0 || config.channelWaitMs > maxQuietMs)
     throw Error('频道等待时间须为 0 至 '+maxQuietMs+' 之间的整数毫秒。');
-  for (const flag of ['stickers','lookupReplies','quoteImages','customEmojis','typing','reactions','inheritThreads','replyIntent','dmDebounce','channelMerge','finishReplyOnJoin','callOnName'])
+  for (const flag of ['stickers','lookupReplies','quoteImages','customEmojis','typing','reactions','inheritThreads','replyIntent','dmDebounce','channelMerge','finishReplyOnJoin','callOnName','callEarlyStt'])
     if (config[flag] !== undefined && typeof config[flag] !== 'boolean') throw Error('频道设置无效。');
   if (config.enabled && (!config.token || !(config.owner || config.channels.length)))
     throw Error('连接前请填写 Bot Token，以及至少一个私信用户或频道 ID。');
@@ -118,16 +119,20 @@ export function configFromSaved(saved) {
   const legacyMode = saved.imageModel ? 'describe' : 'off';
   const config = { ...defaults, autoImageLimits:false, imageMode:fresh ? 'auto' : legacyMode, ...saved };
   delete config.setupPending;
+  config.callEarlyStt = saved.callEarlyStt===true;
   config.language = saved.language === 'en' ? 'en' : 'zh-CN';
   if (fresh) {
+    config.callPauseMs = saved.callPauseMs ?? 1600;
     config.bubbles = { ...bubbleDefaults, scope:'dm', rule:'line', minMs:800, maxMs:1600 };
-    config.callOnName = true;
     config.autoImageLimits = true;
   }
-  // Only first-time setup opts into sticker sending and reaction events.
-  config.social = { ...socialDefaults, stickers:fresh, feedback:fresh, ...saved.social };
+  // Only fresh installs get an independent group default. Keep groupListening
+  // absent on older profiles so their shared naturalListening flag still applies.
+  config.social = { ...socialDefaults, stickers:fresh, feedback:fresh,
+    ...(fresh && {naturalListening:true,groupListening:true}), ...saved.social };
   if (!config.social.activity) config.social.groupActivity=false;
-  if (!config.social.naturalListening) config.social.callGestures=false;
+  if (!config.social.naturalListening && (config.callOnName || config.social.groupListening!==true))
+    config.social.callGestures=false;
   // Old connection-local timers never grant permission to a different plugin.
   // dev.7 required an individual confirmation. Never convert that to automatic access.
   delete config.social.guestGames;
@@ -159,6 +164,7 @@ export async function startPlugin(ctx, makeClient, downloadImage = fetch, callDr
   let active;
   let retryTimer;
   const online=()=>Boolean(active?.online && active.handle && !ctx.signal.aborted);
+  const profiles = createGuestProfiles(ctx,()=>config,()=>online() ? active.client : null);
   const autonomy=connectAutonomy(ctx,()=>online() ? active : undefined,()=>config);
   // Optional host reference. No new tool permissions or extra model request.
   ctx.sessions?.registerContextProvider?.(({channel, text, sessionId}) => {
@@ -699,7 +705,10 @@ export async function startPlugin(ctx, makeClient, downloadImage = fetch, callDr
   }
 
   ctx.effect(() => scheduleReceiptCleanup(ctx));
-  ctx.effect(() => stop);
+  ctx.effect(() => async()=>{
+    try { await stop(); }
+    finally { await closeVoiceDispatchers(ctx); }
+  });
   function voiceRooms(value) {
     const ids = voiceChannelIds(value);
     if (!online()) return {online:false, rooms:ids.map(id => ({id,kind:'offline'}))};
@@ -740,6 +749,7 @@ export async function startPlugin(ctx, makeClient, downloadImage = fetch, callDr
   });
   setupPage(ctx, {
     connectionState,
+    guestProfiles:profiles.lookup,
     checkAutonomy: revision=>serial(async()=>{
       if (config.revision!==revision) return '配置已变更，请刷新设置。';
       return autonomy.check();
@@ -787,6 +797,7 @@ export async function startPlugin(ctx, makeClient, downloadImage = fetch, callDr
     save: (revision, fields) => serial(async () => {
       if (revision !== config.revision) throw Error('配置已变更，请刷新后再保存。');
       const next = validate({ ...fields, language:config.language, autoImageLimits:config.autoImageLimits === true, imageLimitsMiB:config.imageLimitsMiB, pausedRoutes: config.pausedRoutes, token: fields.token || config.token, revision: randomUUID() });
+      next.callGuestNotes = guestNotes(fields.callGuestNotes ?? config.callGuestNotes,next.callGuest,next.owner);
       if (next.callInterrupt === 'auto' && !ctx.models.list('chat').some(m=>m.callable && m.id === next.callJudge))
         throw Error('请在「社交与陪伴 → 语音陪伴」选择已启用的判断模型。');
       if (next.ttsModel) synthesisConnection(ctx,next.ttsModel);
@@ -804,7 +815,9 @@ export async function startPlugin(ctx, makeClient, downloadImage = fetch, callDr
       await ctx.config.save('config.json', next);
       firstRun=false;
       const topicChanged = next.callTopicSeconds !== config.callTopicSeconds;
+      const rosterChanged = next.callGuest !== config.callGuest;
       config = next;
+      if (rosterChanged) await profiles.saved();
       if (reconnect) await restart();
       else {
         if (topicChanged) active?.calls?.topicSettingsChanged();

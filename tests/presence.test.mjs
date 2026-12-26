@@ -62,7 +62,10 @@ async function setup(t,options={}) {
   const ctx={personas:{list:()=>[]},sessions:{registerContextProvider(){}}};
   const state={};
   const calls=createCalls({ctx,client,config,signal:controller.signal,
-    driver:async()=>({connectRoom:()=>({ready:async()=>{},onSpeaker(fn){state.speak=fn;},capture:async()=>{}})}),
+    driver:async()=>({connectRoom:()=>({ready:async()=>{},onSpeaker(fn){state.speak=fn;},capture:async(id,signal,pause,hooks)=>{
+      if (state.noise) hooks.onNoise();
+      else hooks.onVoice();
+    }})}),
     notify:async()=>{},considerMembers:async(peer,data,signal)=>{changes.push({data,signal});await state.wait;},
     receive:async(input,{signal})=>{received.push({input,signal});await state.hold;return {status:'sent'};}});
   assert.match(await calls.control({sender:owner,messageId:'dial'},'鲸鲸通话'),/已接通/);
@@ -78,6 +81,17 @@ async function setup(t,options={}) {
   const tick=async(ms=0)=>{t.mock.timers.tick(ms);await new Promise(r=>setImmediate(r));};
   return {calls,changes,received,config,move,tick,line,state};
 }
+
+test('仅检测到风噪时，仍能判断好友进出',async t=>{
+  const {changes,move,tick,state,calls}=await setup(t);
+  state.noise=true;
+  move(room);
+  state.speak(owner);
+  await tick(3000);
+  assert.equal(changes.length,1);
+  assert.equal(calls.diagnostics().filtered,1);
+  assert.equal(calls.diagnostics().lastSpeech,undefined);
+});
 
 test('进出只判断净变化，先开口、换人、频繁进出和非名单访客均会抑制播报',async t=>{
   const {changes,move,tick,state,calls}=await setup(t);

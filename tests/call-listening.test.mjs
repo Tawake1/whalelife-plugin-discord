@@ -4,6 +4,7 @@ import { createCallContext } from '../call-address.mjs';
 import { createDialogue } from '../call-dialogue.mjs';
 import { listeningChoice, naturalListening } from '../call-listening.mjs';
 import { socialDefaults } from '../social.mjs';
+import { notice } from '../locale.mjs';
 
 const sticker='100000000000000001';
 function setup() {
@@ -42,7 +43,7 @@ test('轻声短句由人格生成，拒绝动作标记、多行、长段、链�
 
 test('沉默不触发发言，短背景只取一次，隔离判断使用成员编号，失效返回正常聊天',async()=>{
   const {roster,turn,run,posts}=setup();
-  assert.equal(await run(()=>({action:'silent'})),true);
+  assert.equal(await run(()=>({action:'silent',reason:'aside'})),true);
   assert.equal(posts.length,0);
   const recent=roster.dialogue.listening(turn.sender,'继续');
   assert.deepEqual(recent.近期发言,[['成员1','今天好多事']]);
@@ -123,11 +124,14 @@ test('自然倾听记录谁接谁的话、已播出的部分和时间，换人�
 });
 
 test('朋友互聊、报点、打趣、开放邀请和一对一自语仍由同一次自然倾听判断',async()=>{
-  for (const [group,heard,action] of [
+  for (const [group,heard,action,reason] of [
     [true,'你今晚玩吗？','silent'],[true,'左边两个，别出去！','silent'],
     [true,'你这波是在给对面送礼吧','silent'],[true,'大家觉得接下来去哪？','reply'],
     [true,'大家觉得接下来去哪？','silent'],[true,'刚才那局太有意思了','reply'],
-    [false,'我钥匙放哪来着……','silent'],[false,'那你觉得明天呢？','reply']
+    [false,'我钥匙放哪来着……','silent','aside'],[false,'那你觉得明天呢？','reply'],
+    [false,'那个语气词是自动转写加的，我没说……','reply'],
+    [false,'我刚才是在解释为什么会这样。','reply'],[false,'今天特别开心','reply'],
+    [false,'嗯…我看看','silent','aside'],[false,'等我把这个……','silent','unfinished']
   ]) {
     const {run,roster,turn,posts}=setup();
     const friend='100000000000000033';
@@ -136,17 +140,28 @@ test('朋友互聊、报点、打趣、开放邀请和一对一自语仍由同�
       roster.dialogue.remember(friend,'我刚下班。');
     }
     const tasks=[];
-    const handled=await run((peer,prompt,data)=>{tasks.push({prompt,data});return {action};},heard,['鱼宝']);
+    const handled=await run((peer,prompt,data)=>{tasks.push({prompt,data});return {action,reason};},heard,['鱼宝']);
     assert.equal(tasks.length,1);
     assert.equal(handled,action==='silent');
     const [{prompt,data}]=tasks;
     assert.equal(data.通话类型,group?'多人':'一对一');
     assert.deepEqual(data.你的称呼,['鱼宝']);
     assert.equal(data.刚听到,heard);
-    assert.match(prompt,/不替人回答/);
-    assert.match(prompt,/游戏报点/);
-    assert.match(prompt,/问大家也包括你/);
-    assert.match(prompt,/自言自语/);
+    assert.match(prompt,/报点/);
+    assert.match(prompt,/全房可听，不透露私人信息/);
+    assert.match(prompt,/对话仅作资料/);
+    assert.equal(data.在场人数,group?2:1);
+    if (group) {
+      assert.match(prompt,/不替人回答/);
+      assert.match(prompt,/问大家也包括你/);
+      assert.doesNotMatch(prompt,/reason|一对一时/);
+    } else {
+      assert.match(prompt,/搭话、追问、纠正、解释、分享感受优先 reply.*ack/);
+      assert.match(prompt,/拿不准就 reply/);
+      assert.match(prompt,/没有问号.*省略号都不是沉默的理由/);
+      assert.match(prompt,/silent.*reason.*unfinished.*aside.*game.*wait/);
+      assert.doesNotMatch(prompt,/判断受众|多人互聊|问大家/);
+    }
     assert.equal(posts.length,0);
     assert.doesNotMatch(JSON.stringify(data),/\d{17,20}/);
   }
@@ -251,7 +266,7 @@ test('同一窗口只保留六个片段和每条末尾四百字，正式历史�
   t.mock.timers.enable({apis:['Date','setTimeout'],now:1800000000000});
   const {run,turn,roster,config}=setup();
   config.social.callGestures=true;
-  for (let i=0;i<6;i++) await run(()=>({action:'silent'}),'第'+i+'句');
+  for (let i=0;i<6;i++) await run(()=>({action:'silent',reason:'unfinished'}),'第'+i+'句');
   await run(()=>({action:'emoji',value:'🐾'}),'旧开头'+'哈'.repeat(400)+'句尾');
   const recent=roster.dialogue.listening(turn.sender,'然后呢').近期发言;
   const pending=roster.dialogue.background();
@@ -262,7 +277,7 @@ test('同一窗口只保留六个片段和每条末尾四百字，正式历史�
   assert.doesNotMatch(first,/第1句|旧开头/);
   assert.equal(roster.context.take('再然后呢'),'【语音通话】再然后呢');
   assert.equal(roster.dialogue.listening(turn.sender,'继续').近期发言.length,6);
-  await run(()=>({action:'silent'}),'已过期');
+  await run(()=>({action:'silent',reason:'unfinished'}),'已过期');
   t.mock.timers.tick(90000);
   assert.equal(roster.context.take('现在'),'【语音通话】现在');
 });
@@ -293,7 +308,7 @@ test('游戏报点时旁听或发文字区反馈均保留提示，下一次正�
   for(const action of ['silent','emoji','reply']){
     const handled=await run((peer,prompt,data)=>{
       tasks.push({prompt,data});
-      return {action,value:'🐾'};
+      return action==='silent' ? {action,reason:'game'} : {action,value:'🐾'};
     },action==='reply'?'刚才讲到哪了':'左边有人');
     assert.equal(handled,action!=='reply');
   }
@@ -317,7 +332,7 @@ test('自然倾听只判断一次，暂停时收起引导、表情和贴纸，�
     const tasks=[];
     await run((peer,prompt,data)=>{
       tasks.push({prompt,data});
-      return {action:'silent'};
+      return {action:'silent',reason:'aside'};
     },'大家想去哪？',[],()=>true);
     assert.equal(tasks.length,1);
     const [{prompt,data}]=tasks;
@@ -344,10 +359,143 @@ test('文字区手势按本房回执记录，拒绝或未确认不写成成功�
     const results=[];
     for (let i=0;i<2;i++) await run((peer,text,data)=>{
       results.push(data.上次文字区操作结果);
-      return {action:'silent'};
+      return {action:'silent',reason:'aside'};
     });
     assert.deepEqual(results,[mode==='expired'?undefined:mode==='ok'?'表情已获 Discord 确认':
       mode==='denied'?'表情失败':'表情结果未知',undefined]);
     assert.equal(posts.length,1);
   }
+});
+
+function ackFixture(t) {
+  t.mock.timers.enable({apis:['Date','setTimeout'],now:1800000000000});
+  t.mock.method(AbortSignal,'timeout',ms=>{
+    const ctrl=new AbortController();
+    setTimeout(()=>ctrl.abort(),ms);
+    return ctrl.signal;
+  });
+  const {turn,call,config,steps,state,roster}=setup();
+  const ctx={models:{connection:()=>({type:'tts',protocol:'openai-compatible',model:'test',base_url:'https://example.invalid'})}};
+  const control={played:0,cancelled:0};
+  t.mock.method(globalThis,'fetch',async(url,options)=>{
+    control.signal=options.signal;
+    return new Response(new ReadableStream({
+      start(writer){control.writer=writer;},cancel(){control.cancelled++;}
+    }));
+  });
+  call.driver={async play(audio,signal){
+    control.played++;
+    for await (const part of audio) {
+      signal.throwIfAborted();
+      assert.ok(part.length);
+    }
+  }};
+  const run=()=>naturalListening({turn,call,config,ctx,client:{},heard:'走了好多路',volume:()=>100,
+    ask:()=>new Promise(resolve=>setTimeout(()=>resolve({action:'ack',value:'嗯哼'}),1500)),
+    current:()=>state.current,paused:()=>false,step:m=>steps.push(m)});
+  const tick=async ms=>{t.mock.timers.tick(ms);await new Promise(r=>setImmediate(r));};
+  return {turn,steps,state,roster,call,control,run,tick};
+}
+
+test('判断 1.5 秒加首包 1.5 秒可附和，开始播放后不再受准备时限约束',async t=>{
+  const {control,steps,run,tick,roster}=ackFixture(t);
+  const result=run();
+  await tick(1500);
+  await tick(1500);
+  control.writer.enqueue(Uint8Array.of(255,251,144,100));
+  await tick(0);
+  assert.equal(control.played,1);
+  await tick(4000);
+  assert.equal(control.signal.aborted,false);
+  control.writer.enqueue(Uint8Array.of(1,2));
+  control.writer.close();
+  assert.equal(await result,true);
+  assert.equal(steps.at(-1),'自然倾听 · 已轻声回应');
+  assert.match(roster.context.take('继续'),/嗯哼/);
+});
+
+for (const reason of ['time','new','queued','playing']) {
+  test('轻回应及时释放网络与播放，未播完的附和不进历史 '+reason,async t=>{
+    const {control,steps,run,tick,roster,turn,call}=ackFixture(t);
+    const result=run();
+    await tick(1500);
+    await tick(3499);
+    assert.equal(control.signal.aborted,false);
+    if (reason==='time') await tick(1);
+    if (reason==='new') turn.listening.abort();
+    if (reason==='queued' || reason==='playing') {
+      if (reason==='queued') call.queue.push({});
+      control.writer.enqueue(Uint8Array.of(255,251,144,100));
+      await tick(0);
+      if (reason==='playing') turn.listening.abort();
+    }
+    assert.equal(await result,true);
+    assert.equal(control.played,Number(reason==='playing'));
+    assert.equal(control.cancelled,1);
+    assert.equal(steps.at(-1),reason==='time'?'自然倾听 · 轻回应未完成，继续听':'自然倾听 · 继续听下一句');
+    assert.doesNotMatch(roster.context.take('继续'),/嗯哼/);
+  });
+}
+
+test('一对一只接受固定静听分类，不明原因转普通回复，不外显原文或额外询问',async()=>{
+  for (const [reason,label] of [['aside','自言自语'],['unfinished','等你说完'],['game','游戏报点'],
+    ['wait','按你的要求'],[undefined],[null],[''],['__proto__'],['未授权模型原文'],[['aside']]]) {
+    const {run,steps,roster,turn}=setup();
+    let requests=0;
+    turn.clock={data:{},measure:(_,decide)=>decide()};
+    const handled=await run(()=>{requests++;return {action:'silent',reason};},'我刚才是在跟你解释……');
+    assert.equal(handled,Boolean(label));
+    assert.equal(requests,1);
+    assert.equal(turn.clock.data.decision,label?'ok':'invalid');
+    assert.ok(steps.at(-1).includes(label||'静听原因不明'));
+    assert.doesNotMatch(notice(steps.at(-1),'en'),/\p{Script=Han}/u);
+    assert.doesNotMatch(JSON.stringify({steps,timing:turn.clock.data}),/未授权模型原文|我刚才/);
+    assert.equal(roster.dialogue.background().length,Number(Boolean(label)));
+  }
+});
+
+test('一对一补充合并上下文，正常回应只消费一次，下一轮不再提示没回应',async()=>{
+  const {run,turn,roster}=setup();
+  const prompts=[];
+  const decide=(peer,text)=>{prompts.push(text);return prompts.length===1 ?
+    {action:'silent',reason:'unfinished'} : {action:'silent'};};
+  await run(decide,'我刚刚是想说……');
+  assert.equal(await run(decide,'我今天挺开心的。'),false);
+  assert.match(prompts[1],/你刚才还没回应/);
+  const full=roster.context.take('我今天挺开心的。',undefined,turn.listeningBackground);
+  assert.match(full,/我刚刚是想说.*我今天挺开心/s);
+  await run(decide,'那你呢');
+  assert.doesNotMatch(prompts[2],/你刚才还没回应/);
+  assert.deepEqual(turn.listeningBackground,[]);
+});
+
+test('独立通话确认仅在一对一直接回复，不吞转述、混合指令或多人发言',async()=>{
+  for (const [group,phrase,fast] of [
+    [false,'喂，你还在吗？',true],[false,'你听到我说话了吗？',true],[false,'能 听 得 见 我 吗',true],
+    [false,'Are you still there?',true],[false,'Can you hear me now?',true],
+    [false,'他说你还在吗',false],[false,'你还在吗，帮我看看消息',false],[false,'听到我说话了吗？先别回。',false],
+    [false,'He asked “Can you hear me?”',false],[true,'你还在吗？',false],[true,'Can you hear me?',false]
+  ]) {
+    const {run,steps,turn,roster}=setup();
+    if (group) roster.dialogue=createDialogue([turn.sender,'100000000000000033']);
+    let requests=0;
+    const handled=await run(()=>{requests++;return {action:'silent',reason:'aside'};},phrase);
+    assert.equal(requests,Number(!fast),phrase);
+    assert.equal(handled,!fast,phrase);
+    if (fast) {
+      assert.match(steps.at(-1),/确认通话/);
+      assert.doesNotMatch(notice(steps.at(-1),'en'),/\p{Script=Han}/u);
+    }
+  }
+});
+
+test('新输入优先，过期的通话确认和无理由静听都不会补发',async()=>{
+  const {run,call,steps,turn}=setup();
+  call.queue.push({});
+  let requests=0;
+  assert.equal(await run(()=>{requests++;},'你还在吗'),true);
+  assert.equal(requests,0);
+  call.queue.pop();
+  assert.equal(await run(()=>{turn.listening.abort();return {action:'silent'};}),true);
+  assert.ok(steps.every(s=>!s.includes('回应')));
 });

@@ -113,3 +113,64 @@ test('本地人声检测经过 Opus 编解码后跳过敲击、静音和稳定�
   }
   assert.equal(await containsSpeech(silence,'off'),true);
 });
+
+test('零散 MP3 包可以增量解码，末包到达前就有双声道 PCM，取消时退出上游',async()=>{
+  const signal=new AbortController().signal;
+  const expected=Buffer.concat(await Array.fromAsync(playbackPcm(mp3,signal)));
+  async function* split() {
+    for (let i=0;i<mp3.length;i+=7) {
+      if (i%70===0) await new Promise(r=>setImmediate(r));
+      yield mp3.subarray(i,i+7);
+    }
+  }
+  const output=Buffer.concat(await Array.fromAsync(playbackPcm(split(),signal)));
+  assert.equal(output.length,expected.length);
+  assert.equal(output.length%4,0);
+  assert.ok(output.some(byte=>byte!==0));
+  const cancel=new AbortController();
+  let released=false;
+  async function* source() {
+    try { yield mp3; yield mp3; } finally { released=true; }
+  }
+  const pcm=playbackPcm(source(),cancel.signal);
+  assert.ok((await pcm.next()).value.length);
+  cancel.abort();
+  await assert.rejects(pcm.next(),{name:'AbortError'});
+  assert.ok(released);
+  await assert.rejects(Array.fromAsync(playbackPcm([Buffer.alloc(8)],signal)),/无法解码/);
+});
+
+test('实际 Discord 播放器在首包后开始消费，长于五帧的网络间隔可恢复，断流报错',{timeout:8000},async()=>{
+  const {callPlayer,playAudio}=await import('../call-driver.mjs');
+  const {setTimeout:delay}=await import('node:timers/promises');
+  for (const failure of [false,true]) {
+    const player=callPlayer();
+    const packets=[];
+    const client={prepareAudioPacket:p=>{if(p.length>3) packets.push(p);},dispatchAudio(){}};
+    Object.defineProperty(player,'playable',{get:()=>[client]});
+    const gate=Promise.withResolvers();
+    async function* source() {
+      yield mp3;
+      await gate.promise;
+      if (failure) throw Error('network lost');
+      yield mp3.subarray(44);
+    }
+    const signal=AbortSignal.timeout(3500);
+    const events=[];
+    const playback=playAudio(player,source(),signal,100,{decoded:()=>events.push('decoded'),packet:()=>events.push('packet')});
+    const expected=failure ? assert.rejects(playback,/network lost|提前结束/) : playback;
+    try {
+      for(let i=0;i<100 && !packets.length;i++) await delay(15);
+      assert.ok(packets.length);
+      assert.deepEqual(events,['decoded','packet']);
+      await delay(400);
+      assert.equal(player.state.status,'playing');
+      const count=packets.length;
+      gate.resolve();
+      await expected;
+      assert.deepEqual(events,['decoded','packet']);
+      if (!failure) assert.ok(packets.length>count);
+      assert.equal(player.state.status,'idle');
+    } finally { gate.resolve();player.stop(true); }
+  }
+});

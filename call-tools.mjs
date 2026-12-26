@@ -1,4 +1,5 @@
 /*! SPDX-License-Identifier: AGPL-3.0-only. See LICENSE-ADDITIONAL. */
+import { isolatedCallData } from './call-dialogue.mjs';
 import { randomUUID } from 'node:crypto';
 import { ChannelType, PermissionFlagsBits as F } from 'discord.js';
 import { quietHours } from './social.mjs';
@@ -129,6 +130,38 @@ export async function writeInRoom(client,config,call,turn) {
   return '未确认';
 }
 
+// A positive match can only skip a standalone nomination. Unknown phrases,
+// replies such as "好" and all mixed requests keep the original isolated turn.
+const smallTalk=[
+  /^(?:你好呀?|嗨|哈喽|早安|早上好|下午好|晚上好|你在吗|你在干嘛|最近怎么样|你今天怎么样|你今天心情怎么样|你吃饭了吗|今天天气怎么样|今天过得怎么样|讲个笑话|哈哈+|真有意思|太好笑了|太棒了)$/u,
+  /^(?:你|现在|你现在)?(?:能不能|能|可以)?(?:听清楚?|听到|听得见|听见)(?:我|我的声音|我说话)?(?:了吗|了没|吗|么|嘛|不)$/u,
+  /^(?:为什么|怎么|为啥)?(?:现在|今天)?(?:你的|语音|通话|回复)?(?:延迟|反应|回复)(?:怎么|为什么|有点|好|很|这么|那么|太|这么的)?(?:高|大|慢|卡)(?:了|啊|呀|呢|吗)?$/u,
+  /^(?:hi|hello|hey|good morning|good afternoon|how are you(?: doing)?(?: today)?|how's it going|can you hear me(?: clearly| now)?|why is (?:the )?(?:latency (?:so )?high|audio delayed)|tell me a joke)$/u,
+  /^(?:こんにちは|おはようございます|聞こえますか|안녕하세요|잘 들려요)$/u
+];
+
+function clearlyChatting({speech,names=[]},tools) {
+  if (!speech || speech.length>160) return false;
+  const line=speech.normalize('NFKC').trim().toLowerCase();
+  // Never strip a possible request as a nickname or assume that a farewell
+  // is just a greeting. Only guard actions available to this speaker.
+  if (tools.includes('discord_leave_voice') && /拜拜|挂|再见|下线|晚安|bye|good ?night/iu.test(line)) return false;
+  if (tools.includes('discord_wait_here') && /等我|等等|稍等|离开|我先|外卖|一会|wait|brb/iu.test(line)) return false;
+  if (tools.includes('discord_call_members') && /谁|几人|几位|进房|退房|闭麦|who/iu.test(line)) return false;
+  if (tools.includes('discord_recent_messages') && /翻|频道|消息|记录|看看|history/iu.test(line)) return false;
+  if (tools.includes('discord_call_write') && /发给|发到|打字|拼写|链接|代码|https?:|write|send/iu.test(line)) return false;
+  let text=line;
+  for (const raw of names) {
+    const name=raw.normalize('NFKC').trim().toLowerCase();
+    if (name && line.startsWith(name) && /^[,、。.!?:\s]/u.test(line.slice(name.length))) {
+      text=line.slice(name.length).replace(/^[,、。.!?:\s]+/u,'');
+      break;
+    }
+  }
+  text=text.replace(/[!?.。~…\s]+$/u,'').replace(/\s+/gu,' ');
+  return smallTalk.some(pattern=>pattern.test(text));
+}
+
 // Adapter permission stays off. These transient handlers only nominate an action;
 // they cannot fetch, send, or disconnect. The call worker rechecks before execution.
 export function supportsCallTools(ctx) {
@@ -168,13 +201,19 @@ export function callTools({ctx,client,signal,config,sessionFor}) {
     } catch { /* Older hosts may not support temporary tools. Keep regular voice available. */ }
   }
   if (!enabled.size) return;
-  return function prepare(call,turn) {
+  return function prepare(call,turn,standalone) {
     const c=config(),owner=turn.sender===c.owner;
     const rooms=owner ? readableRooms(client,c,call) : [];
-    const tools=[...enabled].filter(name=>name==='discord_call_members' ||
-      (owner && (name!=='discord_recent_messages' || rooms.length) &&
-        (name!=='discord_call_write' || writable(client,c,call,turn))));
-    if (!tools.length) return;
+    const tools=[...enabled].filter(name=>{
+      const [key]=specs[name];
+      if (!c.social[key]) return false;
+      if (key==='callMembers') return true;
+      if (!owner) return false;
+      if (key==='callHistory') return rooms.length>0;
+      if (key==='callWrite') return writable(client,c,call,turn);
+      return true;
+    });
+    if (!tools.length || (standalone && clearlyChatting(standalone,tools))) return;
     return async (peer,extra,data,abort)=>{
       const tag='通话选择-'+randomUUID();
       const lifetime=AbortSignal.any([signal,abort,turn.signal]);
@@ -191,8 +230,8 @@ export function callTools({ctx,client,signal,config,sessionFor}) {
           context:{mode:'isolated',tools},signal:lifetime,text:prompt+
             (data.通话类型 ? '选工具前先判断发言对象。本人发言仅标明说话人的身份。对队友的请求、游戏指挥、自言自语或对象不清时不要代为操作。' : '')+
             '未选工具时，'+extra,
-          task:{data:{...data,本人发言:owner,可查看图片:Boolean(c.social.pictures && c.imageMode!=='off'),
-            文字频道:rooms.map((room,i)=>[i+1,shorten(room.name,60)])}}
+          task:{data:isolatedCallData({...data,本人发言:owner,可查看图片:Boolean(c.social.pictures && c.imageMode!=='off'),
+            文字频道:rooms.map((room,i)=>[i+1,shorten(room.name,60)])})}
         })]);
         if (lifetime.aborted || pending!==p) { turn.toolUnavailable=true; return; }
         if (p.choice) { turn.choice=p.choice; return {action:'reply'}; }

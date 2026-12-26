@@ -1,0 +1,52 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { callMetrics,turnClock } from '../call-timing.mjs';
+import { latencyView } from '../settings-theme.mjs';
+
+test('首声耗时按末帧到首包计，重叠部分不重复累加，附和、取消与静听分列',async()=>{
+  const metrics=callMetrics();
+  const trace={room:'private-room',steps:['private-input']};
+  let now=800;
+  const c=turnClock(trace,metrics,0,()=>now);
+  now=810;
+  c.queued();
+  now=1200;
+  c.reused(400,1200);
+  await c.measure('choice',async()=>{now+=150;});
+  c.responding('natural');
+  now+=450;
+  c.delivered();
+  c.requesting();
+  now+=100;
+  c.decoded();
+  now+=40;
+  c.packet();
+  now+=800;
+  c.delivered();
+  c.decoded();
+  c.packet();
+  c.finish();
+  c.finish();
+  assert.deepEqual(trace.timing,{kind:'natural',pause:800,queue:10,stt:800,overlap:400,choice:150,host:450,tts:100,output:40,first:1940});
+  metrics.record({kind:'ack',pause:800,first:1230,decision:'ok'});
+  metrics.record({kind:'silent',decision:'timeout'});
+  metrics.record({kind:'interrupt',floor:'truncated'});
+  metrics.record({kind:'typed',first:400});
+  metrics.record({kind:'reply',outcome:'cancelled',pause:800,first:500});
+  const stats=metrics.summary();
+  assert.deepEqual(stats.rows.map(r=>r.median),[1940,1230,undefined,undefined,undefined,undefined]);
+  assert.deepEqual([stats.decisions,stats.missed,stats.floors,stats.failed],[2,1,1,1]);
+  const view=latencyView(trace.timing,stats);
+  assert.match(view.title,/1940 ms/);
+  assert.match(view.turn.join(' '),/重叠 400 ms/);
+  assert.match(view.stats,/P95 1940 ms/);
+  assert.doesNotMatch(JSON.stringify({view,stats}),/private-|undefined/);
+});
+
+test('时延分组窗口保留最近 100 轮，偶数中位数与 P95 按实际样本统计',()=>{
+  const metrics=callMetrics();
+  for(let i=0;i<=100;i++) metrics.record({kind:'reply',pause:800,first:i*10,floor:'cancelled'});
+  const stats=metrics.summary();
+  assert.equal(stats.floors,0);
+  assert.deepEqual(stats.rows,[{kind:'reply',count:100,n:100,median:505,p95:950}]);
+});

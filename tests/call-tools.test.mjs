@@ -178,3 +178,49 @@ test('自然倾听与通话工具共用任务，先判断受众，不因本人�
   await s.run();
   assert.doesNotMatch(request.text,/选工具前先判断发言对象/);
 });
+
+test('单独选择工具时只跳过整句高置信闲聊，合并倾听判断和不确定表达保留',async()=>{
+  const s=fixture(true);
+  const check=speech=>s.prepare(s.call,s.turn,{speech,names:['鱼宝','Fish']});
+  let calls=0;
+  s.choose=async()=>{calls++;};
+  for (const text of ['鱼宝，能听清吗？','为什么延迟高？','你好！','你今天怎么样','鱼宝，你在干嘛？',
+    'Fish, can you hear me now?', 'Hello!', '聞こえますか？','안녕하세요']) {
+    assert.equal(check(text),undefined,text);
+  }
+  assert.equal(calls,0);
+  assert.equal(s.turn.choice,undefined);
+  assert.deepEqual(s.requests,[]);
+  const chances=['我先拿个外卖','鱼宝，先挂了','拜拜','明天见吧','等我一下','我离开一小会','先这样吧',
+    '能听清吗？能的话把代码打出来','你看下刚才群里那张图','在房间的还有谁','发过来吧','好','嗯嗯',
+    'I’ll be right back','gotta go','またね','我去楼下取点东西','鱼宝，说到这里就行啦'];
+  for (const text of chances) {
+    const ask=check(text);
+    assert.equal(typeof ask,'function',text);
+    await ask(s.turn.roster.peer,'reply',{刚听到:text},s.turn.signal);
+  }
+  assert.equal(calls,chances.length);
+  assert.equal(s.turn.choice,undefined);
+  // The same phrase still gets one combined listening + tools decision.
+  await s.prepare(s.call,s.turn)(s.turn.roster.peer,'listen',{刚听到:'你好',通话类型:'多人'},s.turn.signal);
+  assert.equal(calls,chances.length+1);
+  s.controller.abort();
+});
+
+test('待选工具仍按本轮权限过滤，隔离输入隐去提及、历史和频道名中的原始账号',async()=>{
+  const s=fixture(true);
+  s.room.name='聊天'+guest;
+  s.config.social.callWait=false;
+  const choose=s.prepare(s.call,s.turn,{speech:'看看刚才的消息',names:[]});
+  s.choose=async(session,opts)=>{
+    assert.ok(!opts.context.tools.includes('discord_wait_here'));
+    assert.doesNotMatch(JSON.stringify(opts.task.data),/\d{17,20}/);
+    assert.equal(s.registry.get('discord_wait_here')({},session).content,'当前不可用');
+    s.config.social.callHistory=false;
+    assert.equal(s.registry.get('discord_recent_messages')({channel:1},session).content,'当前不可用');
+  };
+  await choose(s.turn.roster.peer,'reply',{刚听到:'<@!'+owner+'> 看看',近期发言:[['成员1',guest]]},s.turn.signal);
+  assert.equal(s.turn.choice,undefined);
+  assert.deepEqual(s.requests,[]);
+  s.controller.abort();
+});

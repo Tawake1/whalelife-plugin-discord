@@ -2,8 +2,9 @@
  * SPDX-License-Identifier: AGPL-3.0-only. See LICENSE-ADDITIONAL.
  */
 import { setupSupport, connectionSummary } from './support.mjs';
+import { setupGuests, guestStyles } from './settings-guests.mjs';
 import { ui, browserLabels } from './locale.mjs';
-import { channelIds, channelEdits, setupChannelPicker, setupReview, dialogStyles } from './settings-dialogs.mjs';
+import { channelIds, channelEdits, setupChannelPicker, setupReview, suggestedChanges, setupSuggestions, dialogStyles } from './settings-dialogs.mjs';
 import { setupChannelHub, channelRows, channelStyles } from './settings-channels.mjs';
 import { voiceChannelIds } from './voice-channels.mjs';
 import { createHash } from 'node:crypto';
@@ -173,7 +174,7 @@ function searchPrerequisite(el) {
     return needs(fields.social_activity,ui('需先开启我的在线状态和游戏'));
   if (el.closest('#listening-options') && fields.companionMode.value === 'quiet')
     return needs(fields.companionMode,ui('当前为安静陪伴，切换到正常聊天或主动陪伴后可用'));
-  if (el.closest('#listening-gestures') && !fields.social_naturalListening.checked)
+  if (el.closest('#listening-gestures') && !fields.social_naturalListening.checked && fields.groupResponse.value!=='natural')
     return needs(fields.social_naturalListening,ui('需先开启自然倾听'));
   if (el.closest('#topic-delay') && fields.companionMode.value !== 'active')
     return needs(fields.companionMode,ui('选择主动陪伴后可设置等待时间'));
@@ -203,6 +204,7 @@ function setupSearch(settings,routeFor,navigate) {
     imageTimeout:ui('识图超时 图片超时'), imageReasoning:ui('思考模式 推理'), imageModel:ui('识图模型 看图'),
     social_callHistory:ui('查聊天记录 翻历史'),social_callWait:ui('等候 等我'),social_callLeave:ui('道别 离开 挂断'),
     channels:ui('群聊 文字频道 白名单 服务器'), socialChannels:ui('自主参与'),callChannel:ui('语音房 白名单'),
+    groupResponse:ui('自然参与 自然倾听 叫我再回应 叫名字 叫到她的名字才回应 点名 每句都回应'),
     social_naturalListening:ui('附和 接话 倾听'),
     companionMode:ui('语音陪伴模式 主动找话题 安静时主动搭话 主动陪伴 等待时间 安静陪伴 正常聊天'),
     dmQuietMs:ui('防抖 等待'), channelWaitMs:ui('防抖 等待'), owner:ui('本人 ID 用户 私聊 私信'),
@@ -215,7 +217,7 @@ function setupSearch(settings,routeFor,navigate) {
   };
   // Only index static headings and labels, never user input, tokens or diagnostics.
   const entries = [...settings.querySelectorAll('section h2,section h3,section .subnav a, .field > label,.check,section summary,section button:not(.limit button)')]
-    .filter(el=>!el.closest('#first-guide,#voice-suggestion'))
+    .filter(el=>!el.closest('#first-guide,#voice-suggestion,#response-tabs'))
     .map(el => {
       const section = el.closest('section');
       const isTab = el.matches('.subnav a');
@@ -284,7 +286,9 @@ function setupSearch(settings,routeFor,navigate) {
           detail.open = true;
           requestAnimationFrame(()=>detail.classList.remove('reveal-now'));
         }
-        const target = destination.control || destination;
+        const control = destination.control || destination;
+        const target = control.id==='groupResponse' && control.hidden
+          ? document.querySelector('#response-tabs [aria-checked=true]') : control;
         if (!target.matches('input,textarea,select,button,summary,a')) target.tabIndex = -1;
         target.focus({preventScroll:true});
         target.scrollIntoView({block:'center'});
@@ -505,6 +509,45 @@ function setupVolume(callVolume) {
   showVolume();
 }
 
+// Keep the select as the source of truth for draft review, undo and form submission.
+function responseTabs(select) {
+  const tabs=document.getElementById('response-tabs');
+  const buttons=[...select.options].map((option,i)=>{
+    const button=document.createElement('button');
+    button.type='button';
+    button.textContent=option.textContent;
+    button.setAttribute('role','radio');
+    button.addEventListener('click',()=>{
+      if (select.selectedIndex===i) return;
+      select.selectedIndex=i;
+      select.dispatchEvent(new Event('input',{bubbles:true}));
+      select.dispatchEvent(new Event('change',{bubbles:true}));
+    });
+    button.addEventListener('keydown',event=>{
+      const index={Home:0,End:buttons.length-1,ArrowLeft:i-1,ArrowUp:i-1,ArrowRight:i+1,ArrowDown:i+1}[event.key];
+      if (!Number.isInteger(index)) return;
+      event.preventDefault();
+      const next=buttons[(index+buttons.length)%buttons.length];
+      next.focus();
+      next.click();
+    });
+    return button;
+  });
+  tabs.replaceChildren(...buttons);
+  select.hidden=true;
+  tabs.hidden=false;
+  document.getElementById('response-label').addEventListener('click',()=>buttons[select.selectedIndex].focus());
+  function sync() {
+    tabs.style.setProperty('--choice',select.selectedIndex);
+    buttons.forEach((button,i)=>{
+      button.tabIndex=i===select.selectedIndex ? 0 : -1;
+      button.setAttribute('aria-checked',String(i===select.selectedIndex));
+    });
+  }
+  select.addEventListener('input',sync);
+  sync();
+}
+
 export function setupCompanionMode() {
   const mode = document.getElementById('companionMode');
   if (!mode) return;
@@ -512,6 +555,10 @@ export function setupCompanionMode() {
   const help = document.getElementById('companion-help');
   const listening = document.querySelector('[name="social_naturalListening"]');
   const gestures = document.querySelector('[name="social_callGestures"]');
+  const response=document.getElementById('groupResponse');
+  responseTabs(response);
+  const summaries = document.querySelectorAll('[data-group-response]');
+  const cost = document.getElementById('listening-cost');
   const presence = document.querySelector('[name="social_presenceEnabled"]');
   const options = document.getElementById('presence-options');
   presence.setAttribute('aria-controls',options.id);
@@ -536,16 +583,30 @@ export function setupCompanionMode() {
   };
   function update() {
     const active = mode.value === 'active';
+    const quiet = mode.value === 'quiet';
+    const natural=response.value==='natural' || listening.checked;
+    const summary = quiet ? ui('安静陪伴优先，等你叫她或接着追问。')
+      : response.value==='name' ? ui('多人通话时优先等点名，也能接着追问。')
+      : response.value==='natural' ? ui('多人通话时，她会按人格和现场情况决定是否接话。')
+      : ui('多人通话时，每轮有效发言都会尝试触发回复。');
+    for (const el of summaries) el.textContent = summary;
+    document.getElementById('response-help').textContent = {
+      natural:ui('推荐。她会按人格和现场情况决定旁听、附和或接话。直接叫她就能得到回应。'),
+      name:ui('句首先叫她的名字或昵称。她答完后，刚才提问的人可以在 15 秒内直接追问。'),
+      always:ui('每句有效发言都会尝试回复，包括朋友之间的对话。')
+    }[response.value];
+    document.getElementById('quiet-override').hidden=!quiet;
+    cost.hidden = quiet || !natural;
+    document.getElementById('voice-listening-cost').hidden=cost.hidden;
     help.textContent = descriptions[mode.value];
     foldOptions(document.getElementById('listening-options'),mode.value !== 'quiet');
-    foldOptions(document.getElementById('listening-gestures'),listening.checked);
+    if (!natural) gestures.checked=false;
+    foldOptions(document.getElementById('listening-gestures'),natural);
     delay.disabled = !active;
     foldOptions(document.getElementById('topic-delay'),active);
   }
-  listening.addEventListener('input',()=>{
-    if (!listening.checked) gestures.checked = false;
-    update();
-  });
+  listening.addEventListener('input',update);
+  response.addEventListener('input',update);
   mode.addEventListener('input',update);
   mode.addEventListener('change',update);
   update();
@@ -566,7 +627,7 @@ export function callSetupChecks(owner,rooms,message,input,output) {
 function setupVoiceSettings() {
   const form = document.getElementById('discord-settings-form');
   if (!form) return;
-  const {voiceMode, callChannel, callVolume, callInterrupt, callJudge, owner, sttModel, listeningModel, ttsModel} = form.elements;
+  const {voiceMode, callChannel, callEarlyStt, callPauseMs, callNoiseFilter, callVolume, callInterrupt, callJudge, owner, sttModel, listeningModel, ttsModel} = form.elements;
   setupVolume(callVolume);
   const error = document.getElementById('call-channel-error');
   function update() {
@@ -581,6 +642,8 @@ function setupVoiceSettings() {
     foldOptions(callJudge.closest('.field'),smart);
     callJudge.required = smart;
     const direct = voiceMode.value === 'direct';
+    document.getElementById('early-inactive').hidden=!callEarlyStt.checked ||
+      (!direct && sttModel.value && callPauseMs.value==='800' && callNoiseFilter.value==='balanced');
     const show = (direct ? listeningModel : sttModel).closest('.field');
     const hide = (direct ? sttModel : listeningModel).closest('.field');
     // Swap both model rows in the same time span to keep the fields below steady.
@@ -606,7 +669,7 @@ function setupVoiceSettings() {
     const text = complete ? ui('配置齐全 · 4/4') : ui('已配置 ')+ready+'/4';
     if (count.textContent !== text) count.textContent = text;
   }
-  for (const field of [voiceMode, callChannel, callInterrupt, owner,sttModel,listeningModel,ttsModel]) {
+  for (const field of [voiceMode, callEarlyStt, callPauseMs, callNoiseFilter, callChannel, callInterrupt, owner,sttModel,listeningModel,ttsModel]) {
     field.addEventListener('input', update);
     field.addEventListener('change', update);
   }
@@ -784,7 +847,7 @@ function previewVoice() {
 export function liveSetting(key) {
   return ['dmQuietMs','dmDebounce','channelMerge','bubbles','typing','reactions','customEmojis',
     'channelWaitMs','callNoiseFilter','callVolume','callJudge','callInterrupt','callPauseMs',
-    'callTopicSeconds','stickers','lookupReplies','quoteImages'].includes(key);
+    'callGuestNotes','callTopicSeconds','stickers','lookupReplies','quoteImages'].includes(key);
 }
 
 export function requiresReconnect(el) {
@@ -881,8 +944,11 @@ function watchSettingsEdits() {
     const {social_activity:activity,social_groupActivity:group}=form.elements;
     if (edits.includes(group) && group.defaultChecked && !activity.checked && !edits.includes(activity))
       edits=[activity,...edits];
-    if (edits.includes(gestures) && gestures.defaultChecked && !listening.checked && !edits.includes(listening))
-      edits=[listening,...edits];
+    const response=form.elements.groupResponse;
+    if (edits.includes(gestures) && gestures.defaultChecked && !listening.checked && response.value!=='natural') {
+      const parent=listening.defaultChecked ? listening : response;
+      if (!edits.includes(parent)) edits=[parent,...edits];
+    }
     clearTimeout(timer);
     // Only the named controls belong to this draft. Leave route, revision,
     // preview text, independent limit forms and session bindings untouched.
@@ -930,6 +996,7 @@ function watchSettingsEdits() {
   });
   const channelLabels = new Map();
   setupChannelPicker(channelLabels);
+  setupSuggestions(form,changed);
   setupChannelHub(channelLabels);
   setupReview(review,()=>fields.filter(changed),originalIndex,restore,channelLabels);
   // These actions navigate away from the shared form and would discard its draft.
@@ -995,6 +1062,63 @@ export function roomPermissions(room) {
     ui('请在 Discord 的频道权限中为 Bot 开启「') + missing.map(ui).join(ui('」「')) + ui('」。') : ''};
 }
 
+export function latencyView(t={},stats={}) {
+  const label={
+    natural:ui('自然接话'),
+    named:ui('叫名回应'),
+    reply:ui('普通回应'),
+    typed:ui('文字转语音'),
+    lead:ui('引导话题'),
+    ack:ui('轻声附和'),
+    gesture:ui('文字区反馈'),
+    silent:ui('保持倾听'),
+    skipped:ui('跳过发言'),
+    interrupt:ui('打断检测'),
+    interrupted:ui('已被打断'),
+    cancelled:ui('已取消'),
+    error:ui('处理失败'),
+    timeout:ui('判断超时'),
+    truncated:ui('输出截断'),
+    invalid:ui('无效结果'),
+    ok:ui('判断有效'),
+    reused:ui('已复用'),
+    resumed:ui('续说重转'),
+    fallback:ui('回退重转'),
+    KEEP:ui('继续播报'),
+    YIELD:ui('立即让话'),
+    FINISH:ui('说完这句')
+  };
+  const stages={
+    pause:ui('等待收句'),
+    queue:ui('队列等待'),
+    stt:ui('语音转写'),
+    direct:ui('原声直听'),
+    overlap:ui('与收句重叠'),
+    choice:ui('倾听与工具判断'),
+    judge:ui('打断判断'),
+    host:ui('宿主回复'),
+    tts:ui('合成至解码'),
+    output:ui('解码至首包')
+  };
+  const title=[ui('首声耗时'),label[t.kind],label[t.outcome]];
+  if (t.first!==undefined)
+    title.push((t.pause===undefined ? ui('收句后至首包') : ui('末帧至首包'))+' '+t.first+' ms');
+  const turn=Object.keys(stages).filter(k=>t[k]!==undefined).map(k=>stages[k]+' '+t[k]+' ms');
+  if (t.early) turn.push(ui('提前转写')+' · '+label[t.early]);
+  if (t.decision) turn.push(ui('自然倾听')+' · '+label[t.decision]);
+  if (t.floor) turn.push(ui('打断裁判')+' · '+label[t.floor]);
+  const lines=(stats.rows||[]).map(row=>{
+    const summary=label[row.kind]+' × '+row.count;
+    return row.n ? summary+' · '+ui('有效样本')+' '+row.n+' · '+ui('中位数')+' '+row.median+' ms · P95 '+row.p95+' ms' : summary;
+  });
+  if (stats.floors || stats.decisions) lines.push(ui('判断失败次数')+' · '+ui('自然倾听')+' '+
+    stats.missed+'/'+stats.decisions+' · '+ui('打断裁判')+' '+stats.failed+'/'+stats.floors);
+  const early=stats.early;
+  if (early?.sent) lines.push(ui('本次通话')+' · '+ui('提前转写')+' '+early.sent+' '+ui('次试探')+
+    ' / '+early.reused+' '+ui('次复用')+' / '+early.extra+' '+ui('次额外请求'));
+  return {title:title.filter(Boolean).join(' · '),turn,stats:lines.join('\n')};
+}
+
 function watchConnection() {
   const form = document.getElementById('reconnect-form');
   if (!form) return;
@@ -1006,18 +1130,18 @@ function watchConnection() {
   const binding = document.getElementById('binding-preview');
   let timer, reading, posting = false;
 
+  function node(tag, className, text) {
+    const el = document.createElement(tag);
+    el.className = className;
+    el.textContent = text;
+    return el;
+  }
   let lastRooms;
   function renderRooms(rooms = []) {
     const key = JSON.stringify(rooms);
     if (key === lastRooms) return;
     lastRooms = key;
     const list = document.getElementById('diag-rooms');
-    function node(tag, className, text) {
-      const el = document.createElement(tag);
-      el.className = className;
-      el.textContent = text;
-      return el;
-    }
     if (!rooms.length) {
       list.replaceChildren(node('li','help',ui('尚无已保存的语音房。')));
       return;
@@ -1146,13 +1270,21 @@ function watchConnection() {
       const el = document.getElementById(id);
       if (el.textContent !== text) el.textContent = text;
     };
-    show('diag-call', voice.roomStatus || (voice.rooms?.length ? ui('尚未接通') : ''));
+    const filtered = voice.filtered ? ' · ' + ui('本次通话已过滤环境噪声') + ' × ' + voice.filtered : '';
+    show('diag-call', (voice.roomStatus || (voice.rooms?.length ? ui('尚未接通') : '')) + filtered);
     renderRooms(voice.rooms);
     const speech = voice.lastSpeech;
     document.getElementById('diag-trace').hidden = !speech && !voice.inCall;
     document.getElementById('diag-tts-help').hidden = speech?.failedStage !== 'tts';
     show('diag-time', speech ? ui('最近发言 · ') + new Date(speech.at).toLocaleString() + ui(' · 频道 ') + speech.room : '');
     show('diag-speech', speech ? speech.steps.join(' → ') : voice.inCall ? ui('正在等你说话，开口后这里会显示处理进度。') : '');
+    const view=latencyView(speech?.timing,voice.timings);
+    document.getElementById('diag-latency').hidden=!speech?.timing && !view.stats;
+    show('latency-title',view.title);
+    const stages=document.getElementById('latency-turn');
+    if (stages.textContent!==view.turn.join(''))
+      stages.replaceChildren(...view.turn.map(text=>node('span','latency-stage',text)));
+    show('latency-stats',view.stats);
     const report = state.imageReport;
     document.querySelector('.image-report').hidden = !report;
     document.getElementById('image-report').hidden = !report;
@@ -1487,14 +1619,14 @@ function previewBubbles() {
   window.addEventListener('pagehide',clear);
 }
 
-export const appearanceScript = [ui,connectionSummary,channelRows,setupChannelHub,channelIds,channelEdits,setupChannelPicker,setupReview,voiceChannelIds,callSetupChecks,searchPrerequisite,setupSearch,roomPermissions,foldOptions,liveSetting,requiresReconnect,connectionMood,setupVolume].map(fn=>fn.toString()+';').join('') +
-  [setupCompanionMode,setupVoiceSettings,setupVision,setupNavigation,setupWhale,setupPickerMotion,setupHints,previewRoomNames,previewVoice,watchConnection,previewQuietTime,previewBubbles,watchSettingsEdits,setupRecommendations,setupSupport]
+export const appearanceScript = [ui,latencyView,connectionSummary,channelRows,setupChannelHub,channelIds,channelEdits,setupChannelPicker,setupReview,suggestedChanges,setupSuggestions,voiceChannelIds,callSetupChecks,responseTabs,searchPrerequisite,setupSearch,roomPermissions,foldOptions,liveSetting,requiresReconnect,connectionMood,setupVolume].map(fn=>fn.toString()+';').join('') +
+  [setupCompanionMode,setupVoiceSettings,setupVision,setupNavigation,setupWhale,setupPickerMotion,setupHints,setupGuests,previewRoomNames,previewVoice,watchConnection,previewQuietTime,previewBubbles,watchSettingsEdits,setupRecommendations,setupSupport]
     .map(fn=>'document.addEventListener("DOMContentLoaded",'+fn.toString()+');').join('');
 export const englishScript='const discordLabels='+browserLabels+';'+appearanceScript;
 export const englishHash = createHash('sha256').update(englishScript).digest('base64');
 export const scriptHash = createHash('sha256').update(appearanceScript).digest('base64');
 
-export const themeStyles = `
+export const themeStyles = guestStyles + `
 .topbar { display:flex; align-items:center; justify-content:space-between; gap:.7rem; padding:.55rem 0 }
 .crumb { font-size:.85rem; color:var(--muted) }
 .menu { display:none }
@@ -1648,6 +1780,13 @@ nav a[aria-current] svg { color:var(--accent) }
 #diag-rooms { list-style:none; margin-bottom:0; padding:0 }
 #delivery-details .help { margin-bottom:.6rem }
 #diag-trace { padding-left:.88rem; border-left:2px solid var(--edge) }
+#diag-latency { margin-top:.5rem; font-size:.9rem; overflow-wrap:anywhere; font-variant-numeric:tabular-nums }
+#diag-latency summary { cursor:pointer; color:var(--ink); font-weight:600 }
+#diag-latency p { margin:.5rem 0 0; white-space:pre-line; line-height:1.65 }
+#diag-latency p:empty { display:none }
+#latency-turn { display:flex; flex-wrap:wrap; gap:.25rem .55rem }
+.latency-stage { background:var(--edge); border-radius:.35rem; padding:.13rem .4rem; max-width:100% }
+#early-inactive { color:#ffca9b }
 #diag-speech { color:var(--ink); margin-top:.18rem; overflow-wrap:anywhere }
 #diag-tts-help { margin-top:.35rem }
 #delivery-summary.needs-check,#connection-diagnostic small { color:#ffca9b }
@@ -1793,7 +1932,11 @@ h2:focus { outline:none }
 .welcome a:hover { text-decoration:underline }
 .welcome a svg { width:1.05rem }
 .ocean { position:absolute; right:0; bottom:0; height:auto; width:min(47%,25rem) }
-.shortcuts-title { margin:1.7rem 0 .8rem; font-size:1.05rem }
+.shortcut-head { margin:1.35rem 0 .65rem; display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:.5rem }
+.shortcuts-title { margin:0; font-size:1.05rem }
+#suggest-open { display:inline-flex; align-items:center; gap:.45rem; min-height:2.3rem; font-size:.92rem; color:var(--accent); background:var(--selected); border:1px solid transparent; padding:.35rem .72rem; border-radius:.62rem }
+#suggest-open:hover { border-color:var(--accent) }
+#suggest-open svg { width:1.12rem; height:1.12rem }
 .shortcuts { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:.85rem }
 .shortcuts a { text-decoration:none; color:var(--ink); background:var(--panel); border:1px solid var(--line); display:flex;
   gap:.85rem; align-items:center; padding:1.05rem; border-radius:.8rem; font-weight:600 }
@@ -1827,6 +1970,41 @@ h2:focus { outline:none }
 .check+.help,.check+small { display:block; margin:0 3.5rem .85rem 0; font-size:.92rem; line-height:1.65 }
 .check+.help+.check,.check+.check,.help+.social-rule,.check+.field,.check+small+.field,#connection .field:first-of-type { border-top:1px solid var(--line) }
 .check:last-child { padding-bottom:.85rem }
+.response-card .response-field { display:block; padding:1rem 0 .85rem; border-bottom:1px solid var(--line) }
+.response-field>label { display:block; padding:0; margin-bottom:.65rem }
+#response-tabs {
+  display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); isolation:isolate;
+  background:var(--field); border-radius:.72rem; padding:.25rem;
+}
+#response-tabs::before {
+  content:""; grid-area:1 / 1; border-radius:.52rem; background:var(--selected);
+  box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--accent) 55%,transparent);
+  transform:translateX(calc(var(--choice)*100%)); z-index:-1
+}
+#response-tabs button {
+  grid-row:1; color:var(--muted); background:transparent; font-weight:600; padding:.55rem .3rem;
+  border:0; border-radius:.52rem; font-size:.95rem; white-space:normal; line-height:1.4; min-width:0;
+}
+#response-tabs button:first-child { grid-column:1 }
+#response-tabs button:hover { color:var(--ink); background:color-mix(in srgb,var(--ink) 5%,transparent) }
+#response-tabs [aria-checked=true] { color:var(--accent) }
+#response-tabs [aria-checked=true]::before { content:"✓"; margin-right:.35em }
+#response-tabs button:focus-visible { outline:2px solid var(--accent); outline-offset:-2px }
+@media(prefers-reduced-motion:no-preference) {
+  #response-tabs::before { transition:transform .26s cubic-bezier(.6,0,.28,1) }
+  #response-tabs button { transition:color .18s,background .18s }
+}
+@media(max-width:34rem) {
+  #response-tabs { grid-template-columns:1fr; grid-template-rows:repeat(3,1fr) }
+  #response-tabs button { grid-row:auto; grid-column:1; text-align:left; padding-inline:.85rem }
+  #response-tabs button:first-child { grid-row:1 }
+  #response-tabs::before { transform:translateY(calc(var(--choice)*100%)) }
+}
+#quiet-override { color:var(--accent) }
+#response-help { margin-top:.65rem }
+.response-card #listening-gestures>.social-rule { border-top:1px solid var(--line) }
+.response-card #voice-privacy { border-top:1px solid var(--line); padding-top:.9rem }
+.response-card #voice-listening-cost { margin-top:.3rem }
 #listening-gestures { display:flex; flex-direction:column; justify-content:flex-end }
 #listening-gestures>.social-rule { flex:none }
 .social-rule { padding:.35rem 0 .12rem }

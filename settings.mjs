@@ -5,13 +5,14 @@ import { defaultImageLimitMiB, hostImageLimitMiB, imageLimitFor, maxImageLimitMi
 
 import { bubbleDefaults, bubbleDelay, replyBubbles, validateBubbles } from './bubbles.mjs';
 import { VoiceNotice } from './voice.mjs';
-import { presenceControls, socialFields } from './social.mjs';
+import { groupResponse, presenceControls, socialFields } from './social.mjs';
 import { pauseChoices, topicChoices } from './call-dialogue.mjs';
 import { voiceChannelIds } from './voice-channels.mjs';
 import { englishMarkup, notice } from './locale.mjs';
 import { supportPanel } from './support.mjs';
 import { appearanceScript, scriptHash, englishScript, englishHash, themeStyles, connectionMood } from './settings-theme.mjs';
 
+import { guestNotes } from './settings-guests.mjs';
 import { settingsDialogs } from './settings-dialogs.mjs';
 const base = '/plugins/discord';
 import { defaultQuietMs, minQuietMs, maxQuietMs } from './incoming-turns.mjs';
@@ -123,7 +124,7 @@ function renderPage(language, res, content, status = 200, detail = true, start =
   const en=language==='en';
   if (en) content=englishMarkup(content);
   res.writeHead(status, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store',
-    'Content-Security-Policy': `default-src 'none'; script-src 'sha256-${en?englishHash:scriptHash}'; style-src 'unsafe-inline'; connect-src 'self'; media-src blob:; form-action 'self'; base-uri 'none'` });
+    'Content-Security-Policy': `default-src 'none'; script-src 'sha256-${en?englishHash:scriptHash}'; style-src 'unsafe-inline'; connect-src 'self'; img-src data:; media-src blob:; form-action 'self'; base-uri 'none'` });
   res.end(`<!DOCTYPE html><html lang="${en?'en':'zh-CN'}"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>${en?'Discord settings':'Discord 设置'}</title><script>${en?englishScript:appearanceScript}</script><style>
 * { box-sizing:border-box }
@@ -384,7 +385,8 @@ export function setupPage(ctx, api) {
     <div class="field"><label for="token">Bot Token</label><div><input id="token" type="password" name="token" maxlength="512" autocomplete="new-password" aria-describedby="token-help">
     <small id="token-help">${c.token ? '已保存 Token。留空可继续使用，填写新值会替换。' : '从 Discord Developer Portal 的 Bot 页面复制 Token。'}</small></div></div>
     <div class="field"><label for="persona">聊天人格</label><select id="persona" name="persona">${options}</select></div></div>
-    <h3 class="shortcuts-title">常用设置</h3><div class="shortcuts">
+    <div class="shortcut-head"><h3 class="shortcuts-title">常用设置</h3>
+    <button type="button" id="suggest-open" aria-haspopup="dialog" aria-controls="suggest-dialog">${icon('<path d="M10 3c1 6 2 7 8 8-6 1-7 2-8 9-1-7-2-8-8-9 6-1 7-2 8-8ZM19 2v5m-2.5-2.5h5M19 16v5m-2.5-2.5h5"/>')}推荐设置</button></div><div class="shortcuts">
     ${[['dm','设置私聊','用户 ID 与会话绑定'],['voice','设置语音','输入模型与音色'],['social','社交与陪伴','互动方式与权限']].map(([id,title,desc])=>
       '<a href="#'+id+'">'+icon(sections.find(row=>row[0]===id)[2])+'<span>'+title+'<small>'+desc+'</small></span>'+icon('<path d="m9 6 6 6-6 6"/>')+'</a>').join('')}</div>
     ${state.firstRun ? '' : guide}</section>
@@ -407,6 +409,7 @@ export function setupPage(ctx, api) {
     </details></div>
     <div data-pane="channel-voice">
     <p class="help">开启后，可在同服使用 /鲸鲸 加入。请先设置<a href="#dm">私信用户</a>和<a href="#voice">语音模型</a>。<a href="#voice-rooms">管理通话好友 →</a></p>
+    <p class="help" id="listening-cost" hidden><a href="#voice-controls">自然倾听</a>会把发言和近期通话片段额外发给聊天模型，即使她没接话也可能收费。请先告知好友。</p>
     <details class="card hub-manual"><summary>高级设置 · 手动填写语音频道 ID</summary>
     <div class="field"><label for="callChannel">语音频道 ID</label><div><textarea id="callChannel" name="callChannel" rows="3" spellcheck="false" aria-describedby="call-help call-channel-error room-names">${escape(c.callChannel)}</textarea>
     <button type="button" class="choose-channel" data-picker="callChannel" aria-haspopup="dialog" hidden>选择语音频道</button>
@@ -516,30 +519,26 @@ export function setupPage(ctx, api) {
     </div>
     </div><div data-pane="social-call"><div class="card">
     <div class="field"><label for="companionMode">陪伴模式</label><div>
-    <select id="companionMode" name="companionMode" aria-describedby="companion-help" aria-controls="topic-delay listening-options">
+    <select id="companionMode" name="companionMode" aria-describedby="companion-help" aria-controls="topic-delay">
     ${[['quiet','安静陪伴'],['normal','正常聊天（默认）'],['active','主动陪伴']].map(([value,name])=>
       '<option value="'+value+'" '+(value===companionMode(c)?'selected':'')+'>'+name+'</option>').join('')}
-    </select><small id="companion-help" role="status"></small></div></div>
+    </select><small id="companion-help" role="status"></small>
+    <small><span data-group-response role="status"></span> <a href="#voice-controls">设置通话接话方式 →</a></small></div></div>
     <div class="field" id="topic-delay"><label for="callTopicSeconds">安静时主动搭话</label><div>
     <select id="callTopicSeconds" name="callTopicSeconds" aria-describedby="topic-help">
     ${topicChoices.filter(([seconds])=>seconds>0).map(([seconds,label])=>'<option value="'+seconds+'" '+(seconds===(c.callTopicSeconds || 300)?'selected':'')+'>'+label+'</option>').join('')}
     </select><small id="topic-help">到时会额外调用一次聊天模型，她也可以保持安静。没人接话就不再尝试，两次判断至少间隔 3 分钟。多人点名模式下不触发。</small></div></div>
-    <div id="listening-options">
-    ${allow('naturalListening','自然倾听','她可以听、附和、接话，也能按自己的兴趣引导讨论或开启话题。会将本句、近期通话片段、打断提示和已授权的通话状态额外发给聊天模型，可能增加费用。请先告知好友。','你接着说，她就停下附和继续听。直接叫名、打字、通话看图和多人点名模式仍按原规则回应。')}
-    <div id="listening-gestures">
-    ${allow('callGestures','允许在语音房文字区发表情或贴纸','只发单个表情或本服可用贴纸。能查看文字区的人即使没进通话也可能看到。','需要发送消息权限。贴纸还需开启「日常互动」中的发送贴纸。免打扰或文字区暂停期间不会发送。')}
-    </div></div>
     ${allow('pictures','通话时一起看图','需开启消息内容权限和图片识别。多人通话时全房都能听到回复。','将图发在语音房文字区，或同服已允许、Bot 和全体在场成员都能读取历史的文字频道。她会根据发图人 60 秒内接下来的话判断是否看图。')}
     <div class="field"><label for="callInterrupt">通话打断方式</label><div>
     <select id="callInterrupt" name="callInterrupt" aria-describedby="interrupt-help">
     <option value="explicit" ${c.callInterrupt !== 'auto' ? 'selected':''}>明确喊停（默认）</option>
     <option value="auto" ${c.callInterrupt === 'auto' ? 'selected':''}>自主判断</option>
-    </select><small data-tip id="interrupt-help">两种模式都可以叫她的名字说「先听我说」。被打断后，她能在接下来的对话里决定要不要接着讲。</small></div></div>
+    </select><small data-tip id="interrupt-help">两种模式都可以叫她的名字说「先听我说」。被打断后，她能在接下来的对话里决定要不要接着讲。两种模式的长回复都可能分段合成，增加 TTS 请求和费用。</small></div></div>
     <div class="field"><label for="callJudge">判断模型</label><div>
     <select id="callJudge" name="callJudge" aria-describedby="judge-help">
     <option value="">请选择对话模型</option>${imageModels.map(m=>'<option value="'+dataText(m.id)+'"'+(m.id===c.callJudge?' selected':'')+'>'+dataText(m.name)+'</option>').join('')}
-    </select><small data-tip id="judge-help">建议选响应快的模型，如 DeepSeek Flash。她播报时，模型会根据刚听到的话、近期对话和播报进度决定继续讲、说完这句或立即让话。判断超时就继续讲。</small>
-    <small>判断会将发言、近期对话和播报进度发给所选模型，并分句合成语音，可能增加费用。组队前请告知好友。</small></div></div>
+    </select><small data-tip id="judge-help">想更快判断打断时机，优先选响应快、未开启深度思考的模型。模型根据发言和播报进度判断是否让话。超时就继续讲。</small>
+    <small>判断会将发言、近期对话和播报进度发给所选模型，可能增加费用。组队前请告知好友。</small></div></div>
     </div><details class="card interactions" id="call-tools">
     <summary><span>通话工具</span><small id="tool-count" aria-live="polite"${toolsUnavailable?' data-unavailable':''}>${toolsUnavailable?'当前宿主不支持':'已开启 '+tools.filter(k=>c.social[k]).length+'/'+tools.length}</small><span class="disclosure" aria-hidden="true"></span></summary>
     <div class="interaction-options">
@@ -592,9 +591,41 @@ export function setupPage(ctx, api) {
       </div>
     </details>
     <div class="card">
-    <div class="field"><label for="callGuest">通话好友 ID（最多 4 位）</label><div><textarea id="callGuest" name="callGuest" rows="4" aria-describedby="guest-help">${escape(c.callGuest || '')}</textarea>
-    <small id="guest-help">每行一位好友的用户 ID，留空仅限一对一。请告知到场好友，语音会交给模型处理。</small><small data-tip>你和 1 至 4 位好友到场后，/鲸鲸 加入 会按在场成员开启组队通话。五人满组时请给鲸鲸留第六个频道位置。</small></div></div>
-    </div></div><div class="card call-interaction" data-pane="voice-controls">
+    <div class="field"><label for="callGuest">通话好友（最多 4 位）</label><div>
+    <textarea id="callGuest" name="callGuest" rows="4" aria-describedby="guest-help">${escape(c.callGuest || '')}</textarea>
+    <textarea id="callGuestNotes" name="callGuestNotes" aria-label="好友备注" hidden>${dataText(JSON.stringify(guestNotes(c.callGuestNotes,c.callGuest,c.owner)))}</textarea>
+    <div id="guest-roster" data-url="${base}/guest-profiles" hidden>
+      <ul id="guest-list" aria-label="通话好友"></ul>
+      <div class="guest-entry">
+        <input id="guest-id" inputmode="numeric" autocomplete="off" placeholder="粘贴用户 ID" aria-describedby="guest-help guest-feedback">
+        <button id="guest-add" class="primary" type="button">添加好友</button>
+        <span id="guest-count" role="status"></span>
+      </div>
+      <small id="guest-feedback" role="status"></small>
+    </div>
+    <small id="guest-format">每行填写一位好友的用户 ID。</small>
+    <small id="guest-help">留空仅限一对一。请告知好友，语音会交给模型处理。</small><small data-tip>你和 1 至 4 位好友到场后，/鲸鲸 加入 会按在场成员开启组队通话。五人满组时请给鲸鲸留第六个频道位置。</small></div></div>
+    </div></div><div data-pane="voice-controls">
+    <div class="card response-card">
+    <div class="field response-field"><label id="response-label" for="groupResponse">多人接话方式</label><div>
+    <select id="groupResponse" name="groupResponse" aria-describedby="response-help">
+    ${[['natural','自然参与'],['name','叫我再回应'],['always','每句都回应']].map(([value,label])=>
+      '<option value="'+value+'"'+(value===groupResponse(c)?' selected':'')+'>'+label+'</option>').join('')}
+    </select>
+    <div id="response-tabs" role="radiogroup" aria-labelledby="response-label" aria-describedby="response-help" hidden></div>
+    <small id="response-help" role="status"></small>
+    <small id="quiet-override" hidden>安静陪伴优先。一对一和多人都需要先叫她，下面的选择会保留。 <a href="#social-call">调整语音陪伴 →</a></small>
+    </div></div>
+    ${allow('naturalListening','一对一时也自然倾听','默认开启。你找她聊天时，她会优先接话或附和，听出你还没说完时会等一等。关闭后，每句有效发言都会尝试回复。')}
+    <div id="listening-options">
+    <div id="listening-gestures">
+    ${allow('callGestures','允许在语音房文字区发表情或贴纸','只发单个表情或本服可用贴纸。能查看文字区的人即使没进通话也可能看到。','需要发送消息权限。贴纸还需开启「日常互动」中的发送贴纸。免打扰或文字区暂停期间不会发送。')}
+    </div></div>
+    <p class="help">自然倾听或通话工具可能在回复前增加一次判断。想更快听到回复，可按需关闭自然倾听或不用的工具。</p>
+    <p class="help" id="voice-privacy">朋友互聊时仍会经过语音模型。</p>
+    <p class="help" id="voice-listening-cost">自然倾听会把发言、近期通话片段和已授权的状态额外发给聊天模型，即使没有回复也可能收费。请先告知好友。</p>
+    </div>
+    <div class="card call-interaction">
     <div class="field"><label for="callVolume">通话音量</label><div>
     <div class="volume-control">
     <div class="volume-slider">
@@ -614,16 +645,18 @@ export function setupPage(ctx, api) {
     <div class="field"><label for="callNoiseFilter">环境噪声过滤</label><div>
     <select id="callNoiseFilter" name="callNoiseFilter" aria-describedby="noise-help">
     ${[['off','关闭'],['balanced','均衡（默认）'],['strong','加强']].map(([v,label]) => '<option value="'+v+'" '+(v === c.callNoiseFilter ? 'selected':'')+'>'+label+'</option>').join('')}
-    </select><small data-tip id="noise-help">通话时先在本地检测人声，跳过纯噪声片段。键盘声仍会触发时可选「加强」。如果轻声或短句被漏掉，请调回「均衡」或关闭。</small></div></div>
+    </select><small data-tip id="noise-help">本地过滤风扇声、键盘声等噪声。视频对白也可能被当成发言，建议戴耳机或使用按键说话。轻声、短句被漏掉时可调回「均衡」或关闭。</small></div></div>
 
-    <label class="check"><input name="callOnName" type="checkbox" aria-describedby="wake-help" ${c.callOnName ? 'checked' : ''}>多人通话时，叫到她的名字才回应</label>
-    <p class="help" data-tip>默认使用所选聊天人格的名字。把名字放在句首，例如「鱼宝，你觉得呢？」。她答完后，刚才提问的人可在 15 秒内直接追问。一对一时照常回应。</p><p class="help" id="wake-help">朋友互聊时仍会经过语音模型。</p>
+    ${hidden('earlySttSettings','1')}
+    <label class="check"><input name="callEarlyStt" type="checkbox" aria-describedby="early-help early-inactive" ${c.callEarlyStt ? 'checked' : ''}>提前转写（实验）</label>
+    <p class="help" id="early-inactive" role="status" hidden>当前配置下暂不生效。请选好转写模型，将连续发言合并设为「关闭（0.8 秒）」，降噪设为「均衡」。</p>
+    <p class="help" id="early-help">仅适用于语音转写、均衡降噪和 0.8 秒停顿。停顿 0.4 秒时先转写，若继续说话或转写失败，会重新请求，可能重复收费。播报中不启用。</p>
     <div class="field"><label for="callAliases">也可以这样叫她</label><div><textarea id="callAliases" name="callAliases" rows="2" aria-describedby="alias-help">${dataText(c.callAliases || '')}</textarea>
     <small data-tip id="alias-help">可选，每行一个昵称。播报中叫她的名字或昵称说「等一下」或「我先说两句」即可喊停。人格没有名字时，请至少填一个。</small></div></div>
     <label class="check"><input name="finishReplyOnJoin" type="checkbox" aria-describedby="playback-help" ${c.finishReplyOnJoin ? 'checked' : ''}>让新加入的好友听完当前回复</label>
     <p class="help" data-tip>默认在好友加入时停止当前播报。好友离开时，鲸鲸会对留在房里的人说完。</p><p class="help" id="playback-help">勾选后，新进房的好友可能听到上一段对话的回复结尾。</p>
     <a href="#social-call">设置语音陪伴模式、看图与打断方式</a>
-    </div></section>
+    </div></div></section>
     <section id="vision">${heading('vision')}
     ${subnav('图片识别',[['vision','识图设置'],['image-limits','单图上限']])}
     <div data-pane="vision">
@@ -685,6 +718,12 @@ export function setupPage(ctx, api) {
       <ul id="diag-rooms" aria-label="语音房权限"></ul>
       <div id="diag-trace" hidden>
         <div id="diag-time" class="help"></div><p id="diag-speech" role="status"></p>
+        <details id="diag-latency" hidden>
+          <summary id="latency-title"></summary>
+          <p id="latency-turn"></p>
+          <p id="latency-stats"></p>
+          <p class="help">首声计到本地播放器读到首包，不含 Discord 传输。并行阶段不可相加。分组统计最近 100 轮，仅有末帧与首包的正常轮次计入中位数和 P95。</p>
+        </details>
         <p class="help" id="diag-tts-help" hidden>去<a href="#voice">语音 → 听与说</a>点「试听音色」，检查当前语音合成服务。</p>
       </div>
     </div>
@@ -710,6 +749,13 @@ export function setupPage(ctx, api) {
   ctx.web.api(base + '/autonomy-check', async (req,res) => {
     try { const f=await fields(req); json(res,{message:await api.checkAutonomy(f.revision)}); }
     catch { json(res,{message:'暂时无法核对，请确认 Discord 和自主性插件都已启用。'},400); }
+  });
+  ctx.web.api(base + '/guest-profiles', async (req,res) => {
+    if (req.method !== 'POST') return json(res,{error:'POST required'},405);
+    try {
+      const f = await fields(req);
+      json(res,{profiles:await api.guestProfiles(f.ids)});
+    } catch { json(res,{error:'通话好友 ID 格式无效。'},400); }
   });
   ctx.web.api(base + '/voice-rooms', async (req,res) => {
     try { const f = await fields(req); json(res,api.voiceRooms(f.rooms)); }
@@ -757,10 +803,13 @@ export function setupPage(ctx, api) {
         callInterrupt:f.callInterrupt ?? api.state().config.callInterrupt ?? 'explicit',
         callJudge:f.callJudge ?? api.state().config.callJudge ?? '',
         callVolume:Number(f.callVolume ?? api.state().config.callVolume ?? 100),
+        callEarlyStt:f.earlySttSettings==='1' ? f.callEarlyStt==='on' : api.state().config.callEarlyStt===true,
         callNoiseFilter:f.callNoiseFilter ?? api.state().config.callNoiseFilter ?? 'balanced',
-        callOnName:f.callAliases === undefined ? Boolean(api.state().config.callOnName) : f.callOnName === 'on',
+        callOnName:f.groupResponse!==undefined ? f.groupResponse==='name' :
+          f.callAliases===undefined ? Boolean(api.state().config.callOnName) : f.callOnName==='on',
         callAliases:(f.callAliases ?? api.state().config.callAliases ?? '').trim(),
         finishReplyOnJoin:f.callGuest === undefined ? Boolean(api.state().config.finishReplyOnJoin) : f.finishReplyOnJoin === 'on',
+        ...(f.callGuestNotes !== undefined && {callGuestNotes:JSON.parse(f.callGuestNotes)}),
         callGuest:(f.callGuest ?? api.state().config.callGuest ?? '').trim(),
         callChannel:voiceChannelIds(f.callChannel ?? api.state().config.callChannel).join('\n'),
         ttsModel:f.ttsModel ?? api.state().config.ttsModel ?? '', ttsVoice:(f.ttsVoice ?? api.state().config.ttsVoice ?? '').trim(),

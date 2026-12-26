@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { connectionMood, requiresReconnect, callSetupChecks } from '../settings-theme.mjs';
 import { setupPage, companionMode, companionFields } from '../settings.mjs';
-import { presenceControls, socialDefaults } from '../social.mjs';
+import { presenceControls, socialDefaults, groupResponse, callListening } from '../social.mjs';
 
 function render(firstRun=false) {
   const paths = new Map();
@@ -59,7 +59,7 @@ test('首次配置开启三种表情互动，升级保留明确设置及旧版�
   assert.deepEqual(flags({reactions:false,social:{feedback:true}}),[false,false,true]);
   assert.deepEqual(flags({social:{stickers:true,feedback:false}}),[true,true,false]);
   const fresh=configFromSaved({});
-  assert.deepEqual(fresh.social,{...socialDefaults,stickers:true,feedback:true});
+  assert.deepEqual(fresh.social,{...socialDefaults,stickers:true,feedback:true,naturalListening:true,groupListening:true});
   assert.equal(fresh.enabled,false);
   assert.equal(fresh.replyIntent,false);
   assert.equal(socialDefaults.stickers,false);
@@ -408,11 +408,32 @@ test('权限与刷新图标有可搜索的名称，切换权限时保留图标�
   assert.match(html,/matchMedia\('\(prefers-reduced-motion: no-preference\)'\)\.matches\) \{\s*refresh\.querySelector\('svg'\)\.animate/);
 });
 
-test('自然倾听和文字区反馈分别授权，旧配置与新安装都默认关闭',async()=>{
+test('新安装一对一自然倾听、多人自然参与，首次切换语言与升级不覆盖选择',async()=>{
   const {configFromSaved}=await import('../plugin.mjs');
-  for (const saved of [{},{social:{stickers:true,textVoice:true}}]) {
+  for (const saved of [{},{setupPending:true,language:'en',revision:'first'}]) {
+    const config=configFromSaved(saved);
+    assert.equal(companionMode(config),'normal');
+    assert.equal(config.callOnName,false);
+    assert.equal(config.social.naturalListening,true);
+    assert.equal(config.social.groupListening,true);
+    assert.equal(groupResponse(config),'natural');
+    assert.equal(callListening(config.social,false),true);
+    const reopened=configFromSaved(JSON.parse(JSON.stringify(config)));
+    assert.equal(groupResponse(reopened),'natural');
+    assert.equal(callListening(reopened.social,false),true);
+    assert.equal(config.social.callGestures,false);
+    assert.equal(config.social.publicGuestGames,false);
+  }
+  for (const callOnName of [true,false]) for (const naturalListening of [true,false]) {
+    const config=configFromSaved({callOnName,social:{naturalListening}});
+    assert.equal(config.callOnName,callOnName);
+    assert.equal(config.social.naturalListening,naturalListening);
+  }
+  for (const saved of [{enabled:false},{social:{stickers:true,textVoice:true}}]) {
     const {social}=configFromSaved(saved);
     assert.equal(social.naturalListening,false);
+    assert.equal(social.groupListening,undefined);
+    assert.equal(callListening(social,true),false);
     assert.equal(social.callGestures,false);
   }
   const enabled=companionFields({socialSettings:'1',social_naturalListening:'on',companionMode:'normal'},{}).social;
@@ -424,6 +445,82 @@ test('自然倾听和文字区反馈分别授权，旧配置与新安装都默�
   assert.match(html,/她也可以保持安静/);
   assert.match(html,/name="social_callGestures" type="checkbox"/);
   assert.match(html,/能查看文字区的人即使没进通话也可能看到/);
+});
+
+test('多人接话方式映射旧值，三种模式与一对一倾听独立往返，不改变授权范围',async()=>{
+  const {configFromSaved}=await import('../plugin.mjs');
+  for (const callOnName of [true,false]) for (const naturalListening of [true,false]) {
+    const old=configFromSaved({callOnName,social:{naturalListening}});
+    assert.equal(groupResponse(old),callOnName?'name':naturalListening?'natural':'always');
+    assert.equal(callListening(old.social,false),naturalListening);
+  }
+  for (const choice of ['natural','name','always']) for (const solo of [true,false]) {
+    const fields={socialSettings:'2',groupResponse:choice,companionMode:'normal',social_callGestures:'on'};
+    if (solo) fields.social_naturalListening='on';
+    const config=configFromSaved({...companionFields(fields,{}),callOnName:choice==='name'});
+    assert.equal(groupResponse(config),choice);
+    assert.equal(callListening(config.social,false),solo);
+    assert.equal(callListening(config.social,true),choice==='natural');
+    assert.equal(config.social.callGestures,solo || choice==='natural');
+  }
+  assert.throws(()=>companionFields({socialSettings:'2',groupResponse:'invalid'},{}),/多人接话方式/);
+  const {html}=render();
+  const pane=html.split('<div data-pane="voice-controls">')[1].split('</section>')[0];
+  assert.match(pane,/id="groupResponse"[\s\S]*自然参与[\s\S]*叫我再回应[\s\S]*每句都回应/);
+  assert.match(pane,/name="social_naturalListening"/);
+  assert.match(pane,/name="social_callGestures"/);
+  assert.doesNotMatch(html,/name="callOnName"/);
+});
+
+test('多人选择同步中英提示、费用和授权，安静陪伴保留两个选择',async()=>{
+  const {runInNewContext}=await import('node:vm');
+  const {appearanceScript,englishScript}=await import('../settings-theme.mjs');
+  for (const [script,en] of [[appearanceScript,false],[englishScript,true]]) {
+    const controls=new Map(), summary={};
+    function field(id) {
+      if (!controls.has(id)) controls.set(id,Object.assign(new EventTarget(),{
+        id,checked:false,querySelector:()=>null,setAttribute(){},replaceChildren(){},style:{setProperty(){}}
+      }));
+      return controls.get(id);
+    }
+    const mode=field('companionMode'),solo=field('social_naturalListening'),choice=field('groupResponse');
+    const cost=field('listening-cost'),gestures=field('social_callGestures');
+    mode.value='normal';
+    choice.value='natural';
+    choice.options=['natural','name','always'].map(value=>({value}));
+    const document={
+      createElement:()=>field(Symbol()),getElementById:field,querySelector:selector=>field(selector.split('"')[1]),
+      querySelectorAll:selector=>selector==='[data-group-response]'?[summary]:[],
+      addEventListener(event,fn){if(fn.name==='setupCompanionMode') fn();}
+    };
+    runInNewContext(script,{document});
+    const update=el=>el.dispatchEvent(new Event('input'));
+    assert.match(summary.textContent,en?/persona/:/按人格/);
+    assert.equal(cost.hidden,false);
+    gestures.checked=true;
+    solo.checked=true;
+    update(solo);
+    choice.value='name';
+    update(choice);
+    assert.match(summary.textContent,en?/name first/:/等点名/);
+    assert.equal(gestures.checked,true);
+    mode.value='quiet';
+    update(mode);
+    assert.equal(field('quiet-override').hidden,false);
+    assert.equal(cost.hidden,true);
+    assert.equal(gestures.checked,true);
+    mode.value='active';
+    update(mode);
+    assert.equal(choice.value,'name');
+    assert.equal(solo.checked,true);
+    choice.value='always';
+    update(choice);
+    assert.match(summary.textContent,en?/each recognized turn/:/有效发言/);
+    solo.checked=false;
+    update(solo);
+    assert.equal(cost.hidden,true);
+    assert.equal(gestures.checked,false);
+  }
 });
 
 test('连接与排查只用一个面板，初始不展示发言轨迹和空列表，也不在社交子页常驻横幅',()=>{
@@ -480,13 +577,15 @@ test('通话工具折叠时保留五项授权和费用提醒，私聊计时控�
   const {html}=render();
   const tools=html.match(/<details class="card interactions" id="call-tools">([\s\S]*?)<\/details>/)[1];
   assert.match(tools,/已开启 0\/5/);
+  assert.match(html,/未开启深度思考/);
+  assert.match(html,/自然倾听或通话工具可能在回复前增加一次判断/);
   assert.match(tools,/可能增加费用。回复全房可听/);
   assert.deepEqual([...tools.matchAll(/name="social_(call\w+)"/g)].map(m=>m[1]),
     ['callMembers','callHistory','callWrite','callLeave','callWait']);
   assert.match(html,/<div id="dm-timing">[\s\S]*?name="dmQuietMs"[\s\S]*?id="try-quiet"/);
 });
 
-test('新装私聊只按换行分段，组队默认叫名，升级保留旧值和显式选择',async()=>{
+test('新装私聊只按换行分段，组队默认不要求叫名，升级保留旧值和显式选择',async()=>{
   const {configFromSaved,validate}=await import('../plugin.mjs');
   const {bubbleDefaults,replyBubbles}=await import('../bubbles.mjs');
   const fresh=validate(configFromSaved({}));
@@ -494,7 +593,14 @@ test('新装私聊只按换行分段，组队默认叫名，升级保留旧值�
   const reply='好呀！一起去吗？\n我等你。';
   assert.deepEqual(replyBubbles(reply,'dm',fresh.bubbles),['好呀！一起去吗？','我等你。']);
   assert.deepEqual(replyBubbles(reply,'guild',fresh.bubbles),[reply]);
-  assert.equal(fresh.callOnName,true);
+  assert.equal(fresh.callOnName,false);
+  assert.equal(fresh.callPauseMs,1600);
+  assert.equal(fresh.callEarlyStt,false);
+  assert.equal(configFromSaved({enabled:true}).callEarlyStt,false);
+  assert.equal(configFromSaved({callEarlyStt:'true'}).callEarlyStt,false);
+  assert.equal(configFromSaved({callEarlyStt:true}).callEarlyStt,true);
+  assert.equal(configFromSaved({enabled:false}).callPauseMs,2400);
+  assert.equal(configFromSaved({callPauseMs:3500}).callPauseMs,3500);
   assert.equal(fresh.dmQuietMs,1500);
   assert.equal(fresh.autoImageLimits,true);
   assert.equal(fresh.sttModel+fresh.ttsModel,'');
@@ -570,8 +676,8 @@ test('使用指南只渲染一份，新装置顶展开，升级后在常用设�
 
 test('自然倾听的反馈抽屉收起后才隐藏，关闭时立即清除子项授权',()=>{
   const {html}=render();
-  assert.match(html,/foldOptions\(document\.getElementById\('listening-gestures'\),listening\.checked\)/);
-  assert.match(html,/if \(!listening\.checked\) gestures\.checked = false/);
+  assert.match(html,/foldOptions\(document\.getElementById\('listening-gestures'\),natural\)/);
+  assert.match(html,/if \(!natural\) gestures\.checked=false/);
   assert.match(html,/#listening-gestures \{[^}]*justify-content:flex-end/);
   const fold=html.slice(html.indexOf('function foldOptions('),html.indexOf('function setupRecommendations('));
   assert.match(fold,/box\.inert = !open/);
@@ -692,4 +798,42 @@ test('状态感知初始不申请权限，打开一次采用预选项，关闭�
     assert.deepEqual(keys.map(k=>again[k]),keys.map(k=>old[k]));
   }
   assert.throws(()=>companionFields({socialSettings:'2',social_presenceEnabled:'on'},{}),/至少选择/);
+});
+
+test('推荐设置只预览允许调整的字段，缺少私信用户或工具支持时不提供对应授权',async()=>{
+  const {suggestedChanges}=await import('../settings-dialogs.mjs');
+  const toggle=checked=>({type:'checkbox',checked});
+  const fields={owner:{value:''},dmDebounce:toggle(true),dmQuietMs:{value:'1500'},channelMerge:toggle(true),
+    callPauseMs:{value:'2400'},groupResponse:{value:'name'},companionMode:{value:'quiet'},
+    social_naturalListening:toggle(false),social_share:toggle(false),social_memberChanges:toggle(false),
+    social_voiceSignals:toggle(false),social_callLeave:{...toggle(false),disabled:true},social_callWait:toggle(false)};
+  const before=structuredClone(fields);
+  const choices=suggestedChanges(fields);
+  assert.deepEqual(fields,before);
+  const find=name=>choices.find(row=>row.changes.some(([key])=>name===key));
+  assert.deepEqual(choices.filter(r=>!r.detail).flatMap(r=>r.changes),[['callPauseMs','1600']]);
+  assert.match(find('social_share').blocked,/私信用户/);
+  assert.match(find('social_callLeave').blocked,/宿主/);
+  assert.deepEqual(Object.fromEntries(find('groupResponse').changes),
+    {groupResponse:'natural',companionMode:'normal'});
+  assert.ok(choices.filter(r=>r.detail).every(r=>r.detail.length>0));
+  fields.owner.value='100000000000000001';
+  fields.companionMode.value='active';
+  fields.social_naturalListening.checked=true;
+  fields.groupResponse.value='natural';
+  const active=suggestedChanges(fields);
+  assert.ok(!active.find(r=>r.changes.some(([key])=>key==='social_share')).blocked);
+  assert.ok(!active.some(r=>r.changes.some(([key])=>['groupResponse','companionMode','social_naturalListening'].includes(key))));
+});
+
+test('推荐面板在表单外，频道气泡说明脱离列表裁剪并跟随滚动',()=>{
+  const {html}=render();
+  const body=html.split('<main>')[1];
+  assert.ok(body.indexOf('<dialog id="suggest-dialog"')>=0 &&
+    body.indexOf('<dialog id="suggest-dialog"')<body.indexOf('<form id="discord-settings-form"'));
+  assert.match(body,/id="suggest-open" aria-haspopup="dialog"/);
+  assert.match(html,/document.body.append\(tip\)/);
+  assert.match(html,/\.hub-bubble-tip \{[^}]*position:fixed/);
+  assert.doesNotMatch(html,/\.hub-bubble::after/);
+  assert.match(html,/addEventListener\('scroll',followHint,true\)/);
 });

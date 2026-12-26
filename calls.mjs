@@ -1,17 +1,18 @@
 /*! SPDX-License-Identifier: AGPL-3.0-only. See LICENSE-ADDITIONAL. */
+import { callMetrics, turnClock } from './call-timing.mjs';
 import { notice } from './locale.mjs';
 import { createDialogue, judgeFloor, playReply, suggestTopic, topicTimer } from './call-dialogue.mjs';
 import { memberSnapshot, readableSource, readableRooms, readRecent, writeInRoom } from './call-tools.mjs';
 import { naturalListening } from './call-listening.mjs';
 import { randomUUID } from 'node:crypto';
 import { ChannelType, Events, PermissionFlagsBits } from 'discord.js';
-import { hearAudio, synthesizeReply, VoiceNotice } from './voice.mjs';
+import { hearAudio, synthesizeReply, synthesizeReplyStream, VoiceNotice } from './voice.mjs';
 import { asksToStop, callAliases, createCallContext, directlyAddressed, isFollowUp } from './call-address.mjs';
 import { voiceChannelIds } from './voice-channels.mjs';
 import { containsSpeech } from './voice-activity.mjs';
 import { imageAttachments } from './images.mjs';
 import { guestActivities, memberChange, roomReference } from './presence.mjs';
-import { quietHours } from './social.mjs';
+import { callListening, quietHours } from './social.mjs';
 import { addressesBot, snowflake } from './transport.mjs';
 
 export function callGuestIds(value = '', owner) {
@@ -37,7 +38,7 @@ function roomMatches(channel, speakers, bot) {
 export function createCalls({ctx, client, config, signal, receive, notify, bridge, activity, considerMembers, considerListening, prepareTools, onControl, driver = loadDriver,
   interaction = () => config, volume = () => config.callVolume ?? 100, noiseFilter = () => config.callNoiseFilter ?? 'balanced'}) {
   let active;
-  let lastSpeech;
+  let lastSpeech, lastMetrics;
   let commandNotice = '';
   let roomStatus = '尚未发起通话';
   function step(turn, message) {
@@ -52,6 +53,14 @@ export function createCalls({ctx, client, config, signal, receive, notify, bridg
   }
   const recent = new Set();
   const inform = text => { if (!signal.aborted) void notify(text).catch(()=>{}); };
+  function reportError(call,error) {
+    const text=error instanceof VoiceNotice ? error.message : '这句通话未完成，请再说一次。';
+    const now=Date.now();
+    for (const [message,until] of call.notices) if (until<=now) call.notices.delete(message);
+    if (call.notices.has(text)) return;
+    call.notices.set(text,now+60000);
+    inform(text);
+  }
   const aliases = callAliases(config.callAliases);
   function names() {
     const name = ctx.personas.list().find(p => p.id === config.persona)?.name?.trim();
@@ -68,7 +77,7 @@ export function createCalls({ctx, client, config, signal, receive, notify, bridg
     const base = 'call:'+channel.guild.id+':'+channel.id+':'+config.owner;
     const dialogue=createDialogue(speakers);
     const guestTitles=games && guests.length ? identify=>games.titles(channel,speakers,identify) : undefined;
-    return {speakers,guestTitles,pictures:new Map(),dialogue,probes:new Map(),capturing:new Set(),context:createCallContext(dialogue),peer:guests.length ? base+':guest:'+guests.join(':') : base};
+    return {speakers,guestTitles,pictures:new Map(),dialogue,probes:new Map(),subscriptions:new Map(),capturing:new Map(),context:createCallContext(dialogue),peer:guests.length ? base+':guest:'+guests.join(':') : base};
   }
   function discardPictures(roster) {
     for (const picture of roster?.pictures.values() ?? []) {
@@ -142,13 +151,19 @@ export function createCalls({ctx, client, config, signal, receive, notify, bridg
     discardPictures(call.roster);
     call.roster.context.clear();
     call.roster.dialogue.clear();
+    for (const turn of call.roster.capturing.values()) turn.controller.abort();
     for (const probe of call.roster.probes.values()) probe.controller.abort();
     if (config.social?.callMembers) {
       const data=memberChange(channel.guild,call.roster.speakers,next.speakers);
       if (data) call.changes=[...(call.changes||[]),{at:Date.now(),data}].slice(-3);
     }
     scheduleChange(call,next);
+    const previous=call.roster;
     call.roster = next;
+    for (const [id,controller] of previous.subscriptions) {
+      controller.abort();
+      if (next.speakers.has(id)) call.driver?.resume?.(id,sender=>void speak(call,sender));
+    }
     discardQueue(call);
     const turn = call.turn;
     if (!turn) return;
@@ -179,10 +194,11 @@ export function createCalls({ctx, client, config, signal, receive, notify, bridg
     const gain = volume();
     return playReply({turn,text,signal:deliverySignal,
       model:callInterrupt === 'auto' ? callJudge : undefined,
+      synthesizeFirst:(part,signal)=>synthesizeReplyStream(ctx,config.ttsModel,config.ttsVoice,part,signal,turn.clock),
       synthesize:(part,signal)=>synthesizeReply(ctx,config.ttsModel,config.ttsVoice,part,signal),
       play:(data,signal)=>{
         if (turn.readable && !turn.readable()) throw Error('频道权限已改变');
-        return call.driver.play(data,signal,gain);
+        return call.driver.play(data,signal,gain,turn.clock);
       },
       step:message=>step(turn,message)});
   }
@@ -272,6 +288,7 @@ export function createCalls({ctx, client, config, signal, receive, notify, bridg
     while (call.queue.length && active === call) {
       const turn = call.queue.shift();
       call.turn = turn;
+      turn.clock.queued();
       try {
         const {heard,speech,error} = await (turn.probe ?? listen(call,turn));
         turn.signal.throwIfAborted();
@@ -297,10 +314,13 @@ export function createCalls({ctx, client, config, signal, receive, notify, bridg
           }
           turn.roster.invitation = undefined;
         }
-        const ask=!resumed && !paused(call) && !turn.roster.pictures.has(turn.sender) && prepareTools?.(call,turn);
+        const picturePending=turn.roster.pictures.has(turn.sender);
         const listenNames=!resumed && turn.canListen ? names() : undefined;
-        if (listenNames && !directlyAddressed(speech,listenNames) && !turn.roster.pictures.has(turn.sender)) {
-          const handled = await naturalListening({ctx,config,client,activity,call,turn,heard,names:listenNames,ask:ask||considerListening,volume,
+        const listening=listenNames && !directlyAddressed(speech,listenNames) && !picturePending;
+        const ask=!resumed && !paused(call) && !picturePending &&
+          prepareTools?.(call,turn,listening ? undefined : {speech,names:listenNames ?? names()});
+        if (listening) {
+          const handled = await naturalListening({ctx,config,client,activity,call,turn,heard,speech,names:listenNames,ask:ask||considerListening,volume,
             lead:text=>{
               if (!uninterrupted(call,turn)) return false;
               // Cancel if a human starts before playback. Once audible, use the normal floor judge.
@@ -316,8 +336,8 @@ export function createCalls({ctx, client, config, signal, receive, notify, bridg
           if (handled) continue;
         } else if (ask) {
           step(turn,'正在选择通话工具');
-          await ask(turn.roster.peer,'只输出 {"action":"reply"}。',turn.roster.dialogue.listening(turn.sender,heard),
-            AbortSignal.timeout(5000));
+          await turn.clock.measure('choice',()=>ask(turn.roster.peer,'只输出 {"action":"reply"}。',turn.roster.dialogue.listening(turn.sender,heard),
+            AbortSignal.timeout(5000)));
           turn.signal.throwIfAborted();
           if (!turn.choice) step(turn,turn.toolUnavailable?'通话工具未完成，正常回应':'未使用通话工具');
         }
@@ -337,6 +357,8 @@ export function createCalls({ctx, client, config, signal, receive, notify, bridg
           step(turn,'判断是否查看同一人发来的图片');
         }
         turn.messageId ??= randomUUID();
+        turn.clock.responding(turn.typed ? 'typed' : listening ? 'natural' :
+          turn.addressedOnly || directlyAddressed(speech,names()) ? 'named' : 'reply');
         step(turn, '等待聊天模型回复');
         const result = await receive({peer:turn.roster.peer,sender:turn.sender,messageId:turn.messageId,
           ...(turn.nickname && {senderProfile:{nickname:turn.nickname}}),text},{signal:turn.signal},turn.picture,previous,
@@ -350,6 +372,7 @@ export function createCalls({ctx, client, config, signal, receive, notify, bridg
             }
             return roomReference(call.channel.guild,turn.roster.speakers,turn.sender,config.social,activity,turn.roster.guestTitles,config.owner);
           } : undefined);
+        turn.clock.delivered();
         if (result.status !== 'sent') throw Error('通话回复未完成');
         if (turn.completedText && turn.referenced && uninterrupted(call,turn)) {
           if (turn.choice?.key==='callLeave') {
@@ -369,8 +392,9 @@ export function createCalls({ctx, client, config, signal, receive, notify, bridg
           call.topics.afterReply({roster:turn.roster,sessionId:turn.completedSession},interaction().callTopicSeconds);
       } catch (error) {
         failed(turn,error);
-        if (!turn.signal.aborted) inform(error instanceof VoiceNotice ? error.message : '这句通话未完成，请再说一次。');
+        if (!turn.signal.aborted) reportError(call,error);
       } finally {
+        turn.clock.finish(turn.signal.aborted && !turn.completedText);
         if (turn.picture && turn.roster.pictures.get(turn.sender) === turn.picture) {
           clearTimeout(turn.picture.timer);
           turn.roster.pictures.delete(turn.sender);
@@ -381,31 +405,61 @@ export function createCalls({ctx, client, config, signal, receive, notify, bridg
     }
   }
 
+  // A speculative request belongs only to this utterance. No transcript
+  // reaches the dialogue, tools or model until listen() consumes a closed turn.
+  function previewSpeech(call,turn,audio) {
+    if (!audio || !turn || turn.atPlayback || call.turn?.playback || turn.preview || !unchanged(call,turn)) return;
+    const controller=new AbortController();
+    const signal=AbortSignal.any([turn.signal,controller.signal,AbortSignal.timeout(3500)]);
+    const preview=turn.preview={controller,started:performance.now()};
+    // A provider that ignores cancellation must not strand a confirmed turn.
+    const cancelled=Promise.withResolvers();
+    const stop=()=>cancelled.resolve();
+    signal.addEventListener('abort',stop,{once:true});
+    const request=hearAudio(ctx,{mode:'stt',model:config.sttModel,mime:'audio/wav',signal,
+      loadAudio:()=>audio,allowEmpty:true,onRequest(){
+        preview.sent=true;
+        call.metrics.early.sent++;
+      }}).catch(()=>undefined);
+    preview.result=Promise.race([request,cancelled.promise]).finally(()=>{
+      signal.removeEventListener('abort',stop);
+      preview.ended=performance.now();
+    });
+  }
+
+  async function recognize(call,turn,audio,playback) {
+    const trial=turn.preview;
+    if (trial && !trial.controller.signal.aborted) {
+      const text=await trial.result;
+      if (!unchanged(call,turn)) return;
+      if (text && !trial.controller.signal.aborted) {
+        call.metrics.early.reused++;
+        turn.clock.data.early='reused';
+        turn.clock.reused(trial.started,trial.ended);
+        return text;
+      }
+    }
+    turn.signal.throwIfAborted();
+    if (!unchanged(call,turn)) return;
+    if (trial) turn.clock.data.early=trial.controller.signal.aborted ? 'resumed' : 'fallback';
+    const direct=config.voiceMode==='direct';
+    return turn.clock.measure(direct?'direct':'stt',()=>hearAudio(ctx,{mode:config.voiceMode,
+      model:direct?config.listeningModel:config.sttModel,mime:'audio/wav',signal:turn.signal,
+      loadAudio:()=>audio,allowEmpty:true,addressedOnly:Boolean(playback || turn.addressedOnly),
+      onRequest(){ if (trial?.sent) call.metrics.early.extra++; }}));
+  }
+
   async function listen(call, turn, playback) {
     try {
-      const {audio,error} = await turn.capture;
+      const audio=turn.audio;
+      turn.audio=undefined;
       turn.signal.throwIfAborted();
-      if (error) throw error;
-      if (!audio) { step(turn,'未收到有效音频，请再说一次'); return {}; }
-      const mode = noiseFilter();
-      if (mode !== 'off') {
-        let speechDetected;
-        try { speechDetected = await containsSpeech(audio,mode); }
-        catch {
-          // Preserve calls if the local detector module is missing from a manual installation.
-          step(turn,'本地人声检测不可用，沿用原音频');
-        }
-        turn.signal.throwIfAborted();
-        if (speechDetected === false) {
-          step(turn,'已过滤环境噪声，未调用语音模型');
-          return {};
-        }
-      }
       step(turn, config.voiceMode === 'direct' ? '原声直听' : '语音转写');
-      const model = config.voiceMode === 'direct' ? config.listeningModel : config.sttModel;
-      const heard = await hearAudio(ctx,{mode:config.voiceMode,model,mime:'audio/wav',
-        signal:turn.signal,loadAudio:()=>audio,addressedOnly:Boolean(playback || turn.addressedOnly)});
+      if (playback) turn.clock.data.kind='interrupt';
+      const heard=await recognize(call,turn,audio,playback);
+      turn.preview=undefined;
       turn.signal.throwIfAborted();
+      if (!heard) { step(turn,'语音模型未听清，已跳过'); return {}; }
       const speech = config.voiceMode === 'direct' ? heard.split('【听感】', 1)[0].trim() : heard;
       if (playback) {
         const current = () => call.turn?.playback === playback && turn.roster === call.roster &&
@@ -420,7 +474,8 @@ export function createCalls({ctx, client, config, signal, receive, notify, bridg
         if (!turn.commandOnly && playback.model && smart() && current() && playback.roster === turn.roster && speech) {
           turn.roster.probes.delete(turn.sender);
           const data = turn.roster.dialogue.snapshot(playback,turn.sender,speech,names());
-          const action = await judgeFloor(ctx,playback.model,data,AbortSignal.any([turn.signal,playback.signal]));
+          const action=await turn.clock.measure('judge',()=>judgeFloor(ctx,playback.model,data,
+            AbortSignal.any([turn.signal,playback.signal]),2500,reason=>{turn.clock.data.floor=reason;}));
           // A newer explicit stop takes priority over an undecided remark.
           if (playback.stop.signal.aborted) return {};
           if (current() && smart()) {
@@ -452,55 +507,127 @@ export function createCalls({ctx, client, config, signal, receive, notify, bridg
     if (call.turn?.topic && !call.turn.playback) call.turn.controller.abort();
   }
 
-  function speak(call,id) {
-    const roster = call.roster;
-    if (active !== call || !roster.speakers.has(id) || !roomMatches(call.channel,roster.speakers,client.user.id)) return;
-    // Discord may emit another speaking start for a pause still inside this recording.
-    if (roster.capturing.has(id)) return;
-    humanInput(call);
-    const playback = call.turn?.playback;
-    // Merge pauses on the speaker's own Opus subscription. Keep stop detection fast.
-    const pause = playback ? 800 : interaction().callPauseMs ?? 2400;
-    if (roster.probes.has(id)) return;
-    const queued = call.queue.some(turn => turn.sender === id);
-    const responding = call.turn?.sender === id && call.turn.roster === roster && !call.turn.played;
+  function beginSpeech(call,roster,id) {
+    const playback=call.turn?.playback;
     const addressedOnly = config.social?.quietCall || (config.callOnName && roster.speakers.size > 1);
-    const canListen = Boolean(config.social?.naturalListening && considerListening && !addressedOnly && !playback);
-    // One pending utterance per speaker, even during recognition, a light response or model latency.
-    if (!playback && (queued || (responding && !canListen && !prepareTools))) return;
+    const canListen = Boolean(callListening(config.social,roster.speakers.size>1) && considerListening && !addressedOnly && !playback);
+    const responding = call.turn?.sender === id && call.turn.roster === roster && !call.turn.played;
+    if (roster.probes.has(id) || (!playback && (call.queue.some(t=>t.sender===id) ||
+        (responding && !canListen && !prepareTools)))) return;
+    humanInput(call);
     const member = call.channel.guild.members?.cache.get(id);
     const user = member?.user ?? client.users?.cache.get(id);
     const nickname = member?.nickname || user?.globalName || user?.username ||
       (id === call.callerId ? call.callerNickname : undefined);
     const controller = new AbortController();
     const signal = AbortSignal.any([call.signal,controller.signal]);
-    // Start recording immediately. The worker consumes the recordings in speech-start order.
-    roster.capturing.add(id);
-    const capture = (async () => {
-      try { return {audio:await call.driver.capture(id,signal,pause)}; }
-      catch (error) { return {error}; }
-      finally { roster.capturing.delete(id); }
-    })();
-    const turn = {epoch:call.epoch,sender:id,nickname,at:Date.now(),roster,controller,signal,capture,
-      addressedOnly,canListen,invitation:roster.invitation};
-    turn.trace = {at:turn.at, room:call.channel.id, steps:['已收到发言']};
+    const turn = {epoch:call.epoch,sender:id,nickname,at:Date.now(),roster,controller,signal,
+      addressedOnly,canListen,invitation:roster.invitation,atPlayback:playback};
+    roster.capturing.set(id,turn);
+    return turn;
+  }
+
+  // A subscription owns a decoder, never a position in the response queue.
+  async function speak(call,id) {
+    const roster=call.roster;
+    const valid=()=>active===call && call.roster===roster && roster.speakers.has(id) &&
+      roomMatches(call.channel,roster.speakers,client.user.id);
+    if (!valid() || roster.subscriptions.has(id)) return;
+    const controller=new AbortController();
+    roster.subscriptions.set(id,controller);
+    const signal=AbortSignal.any([call.signal,controller.signal]);
+    const mode=noiseFilter();
+    const pause=()=>call.turn?.playback ? 800 : interaction().callPauseMs ?? 2400;
+    let pending, fallback=false;
+    function onVoice() {
+      if (!signal.aborted && valid()) pending=beginSpeech(call,roster,id);
+      return pause();
+    }
+    function refreshMode() {
+      if (mode!==noiseFilter() && !signal.aborted) {
+        controller.abort();
+        call.driver.resume?.(id,sender=>void speak(call,sender));
+      }
+    }
+    function onNoise() {
+      if (!signal.aborted && valid()) call.filtered++;
+      refreshMode();
+    }
+    function onAudio(audio,lastVoice) {
+      const turn=pending;
+      pending=undefined;
+      if (!turn) { refreshMode(); return; }
+      roster.capturing.delete(id);
+      if (!audio || signal.aborted || !valid()) { turn.controller.abort(); return; }
+      turn.audio=audio;
+      turn.trace={at:turn.at, room:call.channel.id, steps:['已收到发言']};
+      turn.clock=turnClock(turn.trace,call.metrics,lastVoice);
+      if (fallback) turn.trace.steps.push('本地人声检测不可用，沿用原音频');
+      enqueueSpeech(call,turn);
+      refreshMode();
+    }
+    try {
+      if (mode==='off') onVoice();
+      const early=config.callEarlyStt===true && mode==='balanced' && config.voiceMode==='stt' && config.sttModel;
+      const audio=await call.driver.capture(id,signal,pause(),{mode,onVoice,onNoise,onAudio,
+        onFallback:()=>{fallback=true;},
+        onPreview:early ? wav=>{
+          if (valid() && !signal.aborted && noiseFilter()==='balanced') previewSpeech(call,pending,wav);
+        } : undefined,
+        onResume:()=>{
+          const trial=pending?.preview;
+          if (trial) {
+            trial.controller.abort();
+            trial.result=undefined;
+          }
+        }
+      });
+      if (!audio?.length || signal.aborted || !valid()) return;
+      // Legacy and test adapters return a WAV instead of streaming utterances.
+      if (mode!=='off') {
+        let accepted=true;
+        if (!fallback) {
+          try { accepted=await containsSpeech(audio,mode); }
+          catch { fallback=true; }
+        }
+        if (!accepted) { onNoise(); return; }
+        onVoice();
+      }
+      onAudio(audio);
+    } catch (error) {
+      if (!signal.aborted && valid()) reportError(call,error);
+    } finally {
+      if (pending) {
+        pending.controller.abort();
+        roster.capturing.delete(id);
+      }
+      roster.subscriptions.delete(id);
+    }
+  }
+
+  function enqueueSpeech(call,turn) {
+    const {sender:id,roster,signal,atPlayback:playback}=turn;
+    const queued=call.queue.filter(t=>t.sender===id).length;
+    if (!playback && queued) { turn.controller.abort(); return; }
     lastSpeech = turn.trace;
     turn.onAbort = () => {
+      if (call.turn!==turn) turn.clock.finish(true);
       if (lastSpeech === turn.trace) turn.trace.steps.push('处理已中止');
     };
     signal.addEventListener('abort', turn.onAbort, {once:true});
     if (playback) {
       // Recognize a possible stop without waiting behind the audio it needs to interrupt.
       roster.probes.set(id,turn);
-      turn.commandOnly = queued && (!playback.model || call.queue.filter(item=>item.sender===id).length >= 2);
+      turn.commandOnly = queued && (!playback.model || queued >= 2);
       turn.probe = listen(call,turn,playback);
       if (turn.commandOnly) {
         // Keep the bounded queue in order while still accepting explicit stops.
         void turn.probe.then(({error}) => {
           if (error) failed(turn,error);
           else step(turn, '播报中指令检查完毕');
+          turn.clock.finish(signal.aborted);
           if (turn.onAbort) turn.signal.removeEventListener('abort',turn.onAbort);
-          if (error && !signal.aborted) inform('没听清播报中的指令，请再说一次。');
+          if (error && !signal.aborted) reportError(call,error);
         });
         return;
       }
@@ -510,6 +637,7 @@ export function createCalls({ctx, client, config, signal, receive, notify, bridg
         const index = call.queue.indexOf(turn);
         if (index !== -1) {
           call.queue.splice(index,1);
+          turn.clock.finish(signal.aborted);
           signal.removeEventListener('abort',turn.onAbort);
         }
       });
@@ -521,7 +649,8 @@ export function createCalls({ctx, client, config, signal, receive, notify, bridg
   async function start(input,group,serverRoom) {
     if (active) return serverRoom ? '通话正在连接或已接通。使用 /鲸鲸 离开 可结束。' : '通话正在连接或已接通。发「鲸鲸挂断」可结束。';
     const controller = new AbortController();
-    const call = {controller,guildId:serverRoom?.guild.id,queue:[],signal:controller.signal,callerId:input.sender,callerNickname:input.senderProfile?.nickname};
+    const call = {controller,guildId:serverRoom?.guild.id,queue:[],filtered:0,notices:new Map(),signal:controller.signal,callerId:input.sender,callerNickname:input.senderProfile?.nickname};
+    lastMetrics=call.metrics=callMetrics();
     call.topics = topicTimer(item=>{ void startTopic(call,item); });
     active = call;
     commandNotice = '';
@@ -611,6 +740,7 @@ export function createCalls({ctx, client, config, signal, receive, notify, bridg
         nickname:data.member?.nick || data.author.global_name || data.author.username,
         addressedOnly:config.social.quietCall || (config.callOnName && roster.speakers.size>1),
         invitation:roster.invitation,probe:{heard:speech,speech},trace:{at,room:call.channel.id,steps:['已收到语音房文字']}};
+      turn.clock=turnClock(turn.trace,call.metrics);
       lastSpeech=turn.trace;
       call.queue.push(turn);
       void processTurns(call);
@@ -671,7 +801,7 @@ export function createCalls({ctx, client, config, signal, receive, notify, bridg
       if (active.turn?.topic) active.turn.controller.abort();
       active.topicStatus = '';
     },
-    diagnostics() { return {inCall:Boolean(active?.roomCheck), roomStatus: [roomStatus,commandNotice,active?.topicStatus].filter(Boolean).map(part=>{
+    diagnostics() { return {timings:lastMetrics?.summary(),filtered:active?.filtered ?? 0,inCall:Boolean(active?.roomCheck), roomStatus: [roomStatus,commandNotice,active?.topicStatus].filter(Boolean).map(part=>{
       // Preserve Discord room names verbatim, even if they match a translated label.
       const prefix='已接通 · ';
       return part.startsWith(prefix) ? notice(prefix,interaction().language)+part.slice(prefix.length) : notice(part,interaction().language);
@@ -718,6 +848,7 @@ export function createCalls({ctx, client, config, signal, receive, notify, bridg
           turn.messageId !== message.replyTo || !roomMatches(call.channel,call.roster.speakers,client.user.id))
         throw Error('通话成员已变动或通话已经结束');
       const deliverySignal = AbortSignal.any([turn.signal,outerSignal]);
+      turn.clock.delivered();
       step(turn, '回复已生成，正在合成语音');
       try {
         const done = await playText(call,turn,message.text,deliverySignal);

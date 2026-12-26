@@ -43,14 +43,16 @@ test('打断配置向后兼容，拒绝未选择模型和异常停顿值',()=>{
 
 test('判定只接受三个完整结果，超时、调用失败、工具请求、过期结果均不让话',async()=>{
   const controller=new AbortController();
-  const ask=(chat,ms)=>judgeFloor({llm:{chat}},'ds',{},controller.signal,ms);
+  const reasons=[];
+  const ask=(chat,ms)=>judgeFloor({llm:{chat}},'ds',{},controller.signal,ms,r=>reasons.push(r));
   for(const action of ['YIELD','FINISH','KEEP'])
     assert.equal(await ask(async input=>{
       assert.equal(input.model,'ds');
+      assert.equal(input.max_tokens,512);
       assert.equal(input.tools,undefined);
       return {text:' '+action+' '};
     }),action);
-  for (const result of [{text:'YIELD because'},{text:'YIELD',finish_reason:'length'},{text:'FINISH',toolCalls:[{}]},{}])
+  for (const result of [{text:'',finish_reason:'length'},{text:'YIELD because'},{text:'YIELD',finish_reason:'length'},{text:'FINISH',toolCalls:[{}]},{}])
     assert.equal(await ask(async()=>result),undefined);
   assert.equal(await ask(async()=>{throw Error('offline');}),undefined);
   assert.equal(await ask(async()=>{await delay(50);return {text:'YIELD'};},5),undefined);
@@ -59,6 +61,7 @@ test('判定只接受三个完整结果，超时、调用失败、工具请求�
   controller.abort();
   late.resolve({text:'YIELD'});
   assert.equal(await pending,undefined);
+  assert.deepEqual(reasons,['YIELD','FINISH','KEEP','truncated','invalid','truncated','invalid','invalid','error','timeout','cancelled']);
 });
 
 test('多人判断按阵容内编号区分成员，不传账号，限制上下文长度和时间',t=>{
@@ -103,7 +106,7 @@ test('说完当前句后停，只提示一次未说完的部分，不自动重�
   assert.equal(dialogue().annotate('继续'),'继续');
 });
 
-test('立即让话取消预合成，标记中断位置，未开启自主判断时仍整段合成',async()=>{
+test('立即让话取消预合成，标记中断位置，明确喊停的短回复仍整段合成',async()=>{
   const {args,turn}=fixture();
   let synthCount=0,cancelled=false;
   assert.equal(await playReply({...args,synthesize:async (data,signal)=>{
@@ -241,4 +244,72 @@ test('安静后只判断一次，提示跳过无人回应的邀请或问题，�
   assert.equal(task.data.在场人数,2);
   assert.match(text,/单行.*240.*离开.*安静.*正忙.*SKIP/);
   assert.match(text,/提问或邀请还没人回应.*SKIP.*共同谈过.*不透露私聊内容/);
+});
+
+test('长回复在两种模式下都能提早出声，只细分第一个长句，保留数字和短句',()=>{
+  const start='说起来我有个新发现：';
+  const rest='那家店周末也开始营业了，我们这次终于不用特意请假过去啦。';
+  const another='还有个特别重要的消息，之前限量发售的小饼干这次也能买到了！';
+  for (const smart of [true,false]) {
+    assert.deepEqual(speechParts(start+rest+another,smart),[start,rest,another]);
+    assert.deepEqual(speechParts('嗯，好的！',smart),['嗯，好的！']);
+    for (const text of ['嗯，'+'好'.repeat(40),'出发时间暂定明天上午10:35'+'左右'.repeat(13),'不'.repeat(100)]) {
+      assert.deepEqual(speechParts(text,smart),[text]);
+    }
+    const long=start+rest+'你好。'.repeat(100);
+    const parts=speechParts(long,smart);
+    assert.equal(parts.length,24);
+    assert.equal(parts.join(''),long);
+  }
+});
+
+test('首段边播边取下一段，最多提前一段，播放结束或打断都清理流',async()=>{
+  for (const mode of ['done','FINISH','YIELD','hangup','failure']) {
+    const {args,turn,played}=fixture();
+    const prepared=[];
+    const parent=new AbortController();
+    let closed=0;
+    const run=playReply({...args,signal:parent.signal,
+      synthesizeFirst:async (text,signal)=>({
+        stream:(async function*(){yield text;signal.throwIfAborted();})(),
+        close:async()=>{closed++;}
+      }),
+      synthesize:async (data,signal)=>{
+        prepared.push({data,signal});
+        if (mode!=='done') return new Promise((resolve,reject)=>signal.addEventListener('abort',()=>reject(signal.reason),{once:true}));
+        return {data};
+      },
+      play:async (data,signal)=>{
+        if (typeof data==='string') return played.push(data);
+        assert.equal(prepared.length,1);
+        assert.equal(prepared[0].data,'看到了一只小狗！');
+        for await (const chunk of data) {
+          played.push(chunk);
+          if (mode==='FINISH') {
+            turn.playback.finish=true;
+            assert.equal(prepared[0].signal.aborted,true);
+            assert.equal(signal.aborted,false);
+          }
+          if (mode==='YIELD') turn.playback.stop.abort();
+          if (mode==='hangup') parent.abort();
+          if (mode==='failure') throw Error('lost');
+        }
+      }
+    });
+    if (mode==='hangup') await assert.rejects(run,{name:'AbortError'});
+    else if (mode==='failure') await assert.rejects(run,/lost/);
+    else assert.equal(await run,mode==='done');
+    assert.equal(closed,1);
+    assert.equal(prepared.length,mode==='done'?2:1);
+    assert.equal(prepared[0].signal.aborted,true);
+    assert.equal(played.join(''),mode==='done'?args.text:'我去散步了。');
+  }
+});
+
+test('首包无效时不启动播放器，不预取，合成错误标记不变',async()=>{
+  const {args,turn,played}=fixture();
+  await assert.rejects(playReply({...args,synthesizeFirst:async()=>{throw Error('invalid MP3');},
+    synthesize:()=>assert.fail('prefetch')}),/invalid MP3/);
+  assert.equal(turn.trace.failedStage,'tts');
+  assert.deepEqual(played,[]);
 });

@@ -3,6 +3,12 @@
  */
 import { ui } from './locale.mjs';
 export const settingsDialogs = `
+  <dialog id="suggest-dialog" class="draft-dialog" aria-labelledby="suggest-title" aria-describedby="suggest-help">
+    <div class="draft-head"><h2 id="suggest-title">推荐设置</h2><button type="button" data-close autofocus aria-label="关闭推荐设置">×</button></div>
+    <small id="suggest-help">勾选想调整的项目。账号、频道、人格和模型保持不变。</small>
+    <div class="draft-scroll" id="suggest-list"></div>
+    <div class="draft-foot"><small id="suggest-count" role="status"></small><button type="button" class="primary" disabled>应用到草稿</button></div>
+  </dialog>
   <dialog id="edit-review" class="draft-dialog" aria-labelledby="review-title">
     <div class="draft-head"><h2 id="review-title">未保存的更改</h2>
       <button type="button" data-close>关闭</button></div>
@@ -39,6 +45,110 @@ export function channelEdits(el, labels) {
   return [describe(before,after,ui('移除')),describe(after,before,ui('新增'))];
 }
 
+// Only listed fields are inspected. Never copy connection details into the preview.
+export function suggestedChanges(fields) {
+  const conversation = {groupResponse:'natural'};
+  if (fields.companionMode.value==='quiet') conversation.companionMode='normal';
+  const choices = [
+    [ui('语音停顿 1.6 秒'),{callPauseMs:'1600'}],
+    [ui('私聊等 1.5 秒再回'),{dmDebounce:true,dmQuietMs:'1500'}],
+    [ui('合并群聊追发'),{channelMerge:true}],
+    [ui('多人自然参与'),conversation,ui('多人通话会额外发送近期发言给聊天模型。不改一对一选项。退出安静陪伴后，两项选择都会生效。')],
+    [ui('私聊与一对一通话接着聊'),{social_share:true},ui('只带入半小时内最近一轮的文字节选，不带入多人通话。'),
+      !/^[1-9]\d{16,19}$/.test(fields.owner.value.trim()) && ui('请先填写私信用户 ID。')],
+    [ui('留意好友进出语音房'),{social_memberChanges:true},ui('用好友称呼和人数判断是否打招呼。安静陪伴或多人点名时不主动开口。')],
+    [ui('留意通话状态'),{social_voiceSignals:true},ui('模型可参考闭麦、耳聋和共享屏幕标记，看不到画面。')],
+    [ui('允许她自主离场'),{social_callLeave:true},ui('她可以在道别后挂断。工具判断会使用近期发言。')],
+    [ui('留在房间等我'),{social_callWait:true},ui('临时走开时暂停主动话题。工具判断会使用近期发言。')]
+  ];
+  return choices.map(([title,targets,detail,reason])=>{
+    const changes = Object.entries(targets).filter(([name,target])=>{
+      const field = fields[name];
+      return (field.type==='checkbox' ? field.checked : field.value)!==target;
+    });
+    const blocked = changes.length && (reason || (changes.some(([name])=>fields[name].disabled) && ui('当前宿主不支持')));
+    return {title,changes,detail,blocked};
+  });
+}
+
+export function setupSuggestions(form,changed) {
+  const dialog = document.getElementById('suggest-dialog');
+  const list = document.getElementById('suggest-list');
+  const count = document.getElementById('suggest-count');
+  const apply = dialog.querySelector('.primary');
+  const fields = form.elements;
+  const node = (tag,text)=>{
+    const el = document.createElement(tag);
+    el.textContent = text;
+    return el;
+  };
+  let picks = [];
+  function update() {
+    const n = picks.filter(item=>item.box.checked).length;
+    count.textContent = n ? ui('已选 ')+n+ui(' 项，保存后生效') : ui('仅更改勾选项');
+    apply.disabled = !n;
+  }
+  function describe(field,value) {
+    if (field.type==='checkbox') return value ? ui('开启') : ui('关闭');
+    if (field.options) return [...field.options].find(o=>o.value===value)?.textContent || ui('未选择');
+    return value ? value+' ms' : ui('未填写');
+  }
+  document.getElementById('suggest-open').addEventListener('click',()=>{
+    picks = [];
+    list.replaceChildren(node('h3',ui('聊天节奏')));
+    let optional = false;
+    for (const {title,detail,changes,blocked} of suggestedChanges(fields)) {
+      if (detail && !optional) {
+        optional = true;
+        list.append(node('h3',ui('按需开启')),node('small',ui('以下功能可能分享通话信息或增加模型费用。请先告知好友。')));
+      }
+      const row = node('label','');
+      row.className = 'suggest-row';
+      const box = document.createElement('input');
+      box.type = 'checkbox';
+      box.disabled = !changes.length || Boolean(blocked);
+      box.checked = !box.disabled && !detail && !changes.some(([name])=>changed(fields[name]));
+      const body = node('span','');
+      body.append(node('strong',title));
+      if (!changes.length || blocked) {
+        body.append(node('small',blocked || ui('已符合')));
+        if (!changes.length) row.classList.add('matched');
+      } else {
+        for (const [name,target] of changes) {
+          const field = fields[name];
+          const before = field.type==='checkbox' ? field.checked : field.value;
+          const label = field.labels?.[0]?.textContent.trim() || title;
+          const diff = node('small',(label===title ? '' : label+' · ')+describe(field,before)+' → ');
+          diff.append(node('ins',describe(field,target)));
+          body.append(diff);
+        }
+        if (detail) body.append(node('small',detail));
+        picks.push({box,changes});
+      }
+      row.append(box,body);
+      list.append(row);
+    }
+    update();
+    dialog.showModal();
+    list.scrollTop = 0;
+  });
+  list.addEventListener('change',update);
+  dialog.querySelector('[data-close]').onclick = ()=>dialog.close();
+  apply.onclick = ()=>{
+    for (const {box,changes} of picks) if (box.checked) {
+      for (const [name,target] of changes) {
+        const field = fields[name];
+        if (field.type==='checkbox') field.checked = target;
+        else field.value = target;
+        field.dispatchEvent(new Event('input',{bubbles:true}));
+        field.dispatchEvent(new Event('change',{bubbles:true}));
+      }
+    }
+    dialog.close();
+  };
+  dialog.addEventListener('close',()=>{ picks=[]; list.replaceChildren(); });
+}
+
 export function setupReview(trigger, edits, originalIndex, restore, labels) {
   const dialog = document.getElementById('edit-review');
   const rows = document.getElementById('review-rows');
@@ -46,6 +156,8 @@ export function setupReview(trigger, edits, originalIndex, restore, labels) {
     if (el.type === 'checkbox') return (before ? el.defaultChecked : el.checked) ? ui('开启') : ui('关闭');
     if (el.tagName === 'SELECT') return el.options[before ? originalIndex(el) : el.selectedIndex]?.textContent || ui('未选择');
     const text = before ? el.defaultValue : el.value;
+    if (el.name === 'callGuestNotes')
+      return Object.entries(JSON.parse(text)).map(([id,note])=>'…'+id.slice(-6)+' · '+note).join(' / ') || ui('未填写');
     if (!text) return ui('未填写');
     if (el.name === 'callVolume') return text + '%';
     return text;
@@ -320,6 +432,24 @@ button.choose-channel { margin-top:.6rem; padding:.32rem .8rem; min-height:2.25r
 #picker-selected { margin-right:auto; color:var(--accent); background:transparent }
 #picker-selected[aria-pressed=true],#picker-selected:hover:enabled { background:var(--selected) }
 .draft-foot { justify-content:flex-end }
+#suggest-dialog .draft-head { flex-wrap:nowrap }
+#suggest-dialog [data-close] { flex:none; font-size:1.45rem; line-height:1; padding:.25rem .55rem }
+#suggest-list .suggest-row+.suggest-row { margin-top:.24rem }
+#suggest-list { padding:.25rem .8rem .5rem }
+#suggest-list h3 { margin:.72rem 0 .38rem; font-size:.92rem; color:var(--accent) }
+#suggest-list h3+small { margin-bottom:.4rem }
+.suggest-row { display:flex; gap:.8rem; align-items:flex-start; padding:.68rem; border-radius:.55rem; cursor:pointer }
+.suggest-row:has(:checked) { background:var(--selected) }
+.suggest-row:hover:has(:enabled) { background:#35374b }
+.suggest-row:has(:disabled) { cursor:default; color:var(--muted) }
+.suggest-row input { margin:.22rem 0 0; flex:none; accent-color:var(--toggle); width:1.08rem; height:1.08rem }
+.suggest-row span { min-width:0; flex:1 }
+.suggest-row strong { font-weight:600 }
+.suggest-row ins,.suggest-row.matched small { color:var(--on); text-decoration:none }
+.suggest-row.matched span { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:.3rem }
+.suggest-row.matched input { visibility:hidden }
+.suggest-row.matched small::before { content:'✓ '; font-weight:700 }
+#suggest-count { margin-right:auto }
 @media(max-width:38rem) {
   .draft-dialog { max-height:92dvh; padding:.92rem; gap:.65rem }
   .picker-filter { grid-template-columns:minmax(0,1fr) }
